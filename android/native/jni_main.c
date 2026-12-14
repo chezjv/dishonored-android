@@ -71,6 +71,7 @@ extern const char *acGetVulkanDriverSummary(void);
  * of the JIT (TM_PARALLEL_JIT, AC_JIT_STRONGMEM, TM_MISS_CACHE, DISHONORED_UE_LANG, ...) can be
  * kept on a device without an intent extra on every start. A line of the file wins over the
  * launcher and over the "env" extra. */
+void ac_d3d9_set_render_size(unsigned w, unsigned h);
 static char g_env_file_note[512];
 static void load_env_file(const char *user_dir) {
     char ep[1100]; snprintf(ep, sizeof ep, "%s/env.txt", user_dir);
@@ -118,6 +119,18 @@ JNIEXPORT void JNICALL Java_ch_plum_dishonoredrecomp_MainActivity_nativeStart(JN
     jstring s[4] = { exe, game, user, temp };
     for (int i = 0; i < 4; i++) { const char *u = (*env)->GetStringUTFChars(env, s[i], NULL); snprintf(g_paths[i], 1024, "%s", u); (*env)->ReleaseStringUTFChars(env, s[i], u); }
     load_env_file(g_paths[2]);
+    /* The render size asked for on the command line (launcher setting, "env" extra or env.txt)
+     * has to be one of the display modes offered to the game: Dishonored checks -ResX/-ResY
+     * against the adapter mode list and otherwise starts in 1280x720, which Android then
+     * stretches to the screen (a 16:9 picture on a 21:9 display). Announcing the size before the
+     * game enumerates the modes puts it in the list (android_wsi.cpp, getDisplayMode). */
+    { const char *cl = getenv("TM_CMDLINE");
+      const char *rx = cl ? strstr(cl, "-ResX=") : NULL, *ry = cl ? strstr(cl, "-ResY=") : NULL;
+      int rw = rx ? atoi(rx + 6) : 0, rh = ry ? atoi(ry + 6) : 0;
+      if (rw >= 320 && rh >= 240) {
+          ac_d3d9_set_render_size((unsigned)rw, (unsigned)rh);
+          __android_log_print(ANDROID_LOG_INFO, "DishonoredRecomp", "render size %dx%d announced as a display mode", rw, rh);
+      } }
     acLoadCustomVulkanDriver(g_paths[3]);
     /* DXVK writes its log and pipeline state cache next to the user data
      * (the process working directory is not writable on Android). */
