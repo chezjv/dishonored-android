@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -38,14 +39,84 @@ void tm_path_set_roots(const char *game, const char *user, const char *temp) {
 
 static int prefix_ci(const char *s, const char *p) { return !strncasecmp(s, p, strlen(p)) && (s[strlen(p)] == 0 || s[strlen(p)] == '/'); }
 
-/* Resolve each component case-insensitively below `root` (already exists). */
-static void resolve_ci(char *path, size_t root_len) {
+/* ---- paths below the game folder that are known not to exist ------------------------------
+ * Unreal Engine 3 does not remember a localization file that is absent: every Localize() call
+ * asks again for <Package>.<LANG> in each localization folder and then for the INT fallback
+ * (an installation that carries one language only has no INT folder at all). On Windows a
+ * failed lookup costs microseconds. On Android, through the FUSE layer of a removable volume,
+ * the failed stat() costs milliseconds and the case-insensitive directory scan behind it far
+ * more (0.5 s for a folder of 650 files on an exFAT card): start-up takes minutes and a frame
+ * seconds. The game never writes below its own folder, so a path that was not there stays
+ * absent: remember it, with the answer resolve_ci() gave, and reply at once the next time.
+ * Whatever creates or renames below the game folder forgets the whole table
+ * (tm_path_forget_missing). TM_MISS_CACHE=0 turns it off. */
+#define MISS_SLOTS 8192
+static struct { uint32_t h; int code; char *asked; char *resolved; } g_miss[MISS_SLOTS];
+static pthread_mutex_t g_miss_mu = PTHREAD_MUTEX_INITIALIZER;
+static unsigned g_miss_n, g_miss_gen;
+static int g_miss_on = -1;
+static int miss_enabled(void) {
+    if (g_miss_on < 0) { const char *e = getenv("TM_MISS_CACHE"); g_miss_on = !(e && *e == '0'); }
+    return g_miss_on;
+}
+static int in_game_tree(const char *host) {
+    size_t n = strlen(g_game_dir);
+    return n && !strncmp(host, g_game_dir, n) && host[n] == '/';
+}
+static uint32_t miss_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) { h ^= (uint32_t)tolower((unsigned char)*s); h *= 16777619u; }
+    return h ? h : 1;
+}
+/* 0: not known; 2 (file not found) or 3 (path not found), and the resolved spelling in `out`. */
+static int miss_lookup(const char *asked, char *out, size_t cap) {
+    uint32_t h = miss_hash(asked);
+    int code = 0;
+    pthread_mutex_lock(&g_miss_mu);
+    if (g_miss[h % MISS_SLOTS].h == h && !strcasecmp(g_miss[h % MISS_SLOTS].asked, asked)) {
+        code = g_miss[h % MISS_SLOTS].code;
+        snprintf(out, cap, "%s", g_miss[h % MISS_SLOTS].resolved);
+    }
+    pthread_mutex_unlock(&g_miss_mu);
+    return code;
+}
+/* `gen`: g_miss_gen read before the look-up on disk. Something created since then: the answer
+ * may be out of date, it is not kept. */
+static void miss_note(const char *asked, const char *resolved, int code, unsigned gen) {
+    uint32_t h = miss_hash(asked);
+    char *a = strdup(asked), *r = strdup(resolved);
+    if (!a || !r) { free(a); free(r); return; }
+    pthread_mutex_lock(&g_miss_mu);
+    if (gen != g_miss_gen) { pthread_mutex_unlock(&g_miss_mu); free(a); free(r); return; }
+    if (g_miss[h % MISS_SLOTS].h) { free(g_miss[h % MISS_SLOTS].asked); free(g_miss[h % MISS_SLOTS].resolved); }
+    else g_miss_n++;
+    g_miss[h % MISS_SLOTS].h = h; g_miss[h % MISS_SLOTS].code = code;
+    g_miss[h % MISS_SLOTS].asked = a; g_miss[h % MISS_SLOTS].resolved = r;
+    pthread_mutex_unlock(&g_miss_mu);
+}
+/* A file or folder is about to appear at (or move to) `host`. */
+void tm_path_forget_missing(const char *host) {
+    if (!host || !in_game_tree(host)) return;
+    pthread_mutex_lock(&g_miss_mu);
+    g_miss_gen++;
+    if (g_miss_n) {
+        for (int i = 0; i < MISS_SLOTS; i++) if (g_miss[i].h) { free(g_miss[i].asked); free(g_miss[i].resolved); }
+        memset(g_miss, 0, sizeof g_miss);
+        g_miss_n = 0;
+    }
+    pthread_mutex_unlock(&g_miss_mu);
+}
+
+/* Resolve each component case-insensitively below `root` (already exists). Returns 0 when the
+ * path exists, 2 when its last component is missing, 3 when a folder on the way is missing. */
+static int resolve_ci(char *path, size_t root_len) {
     struct stat st;
-    if (stat(path, &st) == 0) return;
+    if (stat(path, &st) == 0) return 0;
     char out[2048];
     size_t olen = root_len;
     memcpy(out, path, root_len); out[olen] = 0;
     const char *p = path + root_len;
+    int miss = 0;
     while (*p) {
         while (*p == '/') p++;
         if (!*p) break;
@@ -54,20 +125,25 @@ static void resolve_ci(char *path, size_t root_len) {
         char comp[512];
         if (clen >= sizeof comp) clen = sizeof comp - 1;
         memcpy(comp, p, clen); comp[clen] = 0;
-        char cand[2048];
-        snprintf(cand, sizeof cand, "%s/%s", out, comp);
-        if (stat(cand, &st) != 0) {
-            DIR *d = opendir(olen ? out : "/");
-            if (d) {
-                struct dirent *de;
-                while ((de = readdir(d))) if (!strcasecmp(de->d_name, comp)) { snprintf(comp, sizeof comp, "%s", de->d_name); break; }
-                closedir(d);
+        if (!miss) {                 /* below a missing folder there is nothing left to look up */
+            char cand[2048];
+            snprintf(cand, sizeof cand, "%s/%s", out, comp);
+            if (stat(cand, &st) != 0) {
+                int found = 0;
+                DIR *d = opendir(olen ? out : "/");
+                if (d) {
+                    struct dirent *de;
+                    while ((de = readdir(d))) if (!strcasecmp(de->d_name, comp)) { snprintf(comp, sizeof comp, "%s", de->d_name); found = 1; break; }
+                    closedir(d);
+                }
+                if (!found) miss = e ? 3 : 2;
             }
         }
         olen = (size_t)snprintf(out + olen, sizeof out - olen, "/%s", comp) + olen;
         p += clen;
     }
     snprintf(path, 2048, "%s", out);
+    return miss;
 }
 
 /* Normalise a Windows path: absolute, backslashes -> '/', drop . and .. */
@@ -93,7 +169,9 @@ static void win_normalize(const char *in, char *out, size_t cap) {
     if (n == 0 && k < cap) snprintf(out + k, cap - k, "\\");
 }
 
-int tm_path_to_host(const char *winpath, char *out, size_t cap) {
+/* Map a Windows path to a host path. Returns 0, or 2 / 3 (the Windows error codes for a missing
+ * file / a missing folder on the way) when the path is known not to exist. */
+int tm_path_to_host_miss(const char *winpath, char *out, size_t cap) {
     char norm[2048];
     win_normalize(winpath, norm, sizeof norm);
     char rest[2048];
@@ -101,12 +179,14 @@ int tm_path_to_host(const char *winpath, char *out, size_t cap) {
     for (char *c = rest; *c; c++) if (*c == '\\') *c = '/';
     char host[2048];
     size_t root_len;
+    int game = 0;
     const char *gamew = "/Dishonored";
     const char *savew = "/Users/Player/Documents/My Games/Dishonored/DishonoredGame/SaveData";
     const char *saves_env = getenv("DISHONORED_SAVES_DIR");
     if (norm[0] == 'C' && prefix_ci(rest, gamew)) {
         snprintf(host, sizeof host, "%s%s", g_game_dir, rest + strlen(gamew));
         root_len = strlen(g_game_dir);
+        game = miss_enabled();
     } else if (norm[0] == 'C' && saves_env && *saves_env && prefix_ci(rest, savew)) {
         snprintf(host, sizeof host, "%s%s", saves_env, rest + strlen(savew));
         root_len = strlen(saves_env);
@@ -122,12 +202,26 @@ int tm_path_to_host(const char *winpath, char *out, size_t cap) {
     }
     size_t L = strlen(host);
     while (L > root_len + 1 && host[L - 1] == '/') host[--L] = 0;
-    resolve_ci(host, root_len);
+    int miss;
+    unsigned gen = 0;
+    char asked[2048];
+    if (game) {
+        if ((miss = miss_lookup(host, out, cap)) != 0) return miss;
+        pthread_mutex_lock(&g_miss_mu); gen = g_miss_gen; pthread_mutex_unlock(&g_miss_mu);
+        snprintf(asked, sizeof asked, "%s", host);
+    }
+    miss = resolve_ci(host, root_len);
+    if (miss && game) miss_note(asked, host, miss, gen);
     snprintf(out, cap, "%s", host);
+    return miss;
+}
+int tm_path_to_host(const char *winpath, char *out, size_t cap) {
+    tm_path_to_host_miss(winpath, out, cap);
     return 0;
 }
 
 static void mkdirs_parent(const char *path) {
+    tm_path_forget_missing(path);   /* every creation of a file or folder comes through here */
     char tmp[2048];
     snprintf(tmp, sizeof tmp, "%s", path);
     char *slash = strrchr(tmp, '/');
@@ -164,7 +258,7 @@ static int fs_log(void) {
 }
 static uint32_t open_file(const char *winpath, uint32_t access, uint32_t disp, uint32_t attrs) {
     char host[2048];
-    tm_path_to_host(winpath, host, sizeof host);
+    int miss = tm_path_to_host_miss(winpath, host, sizeof host);
     if (fs_log() && (strcasestr(winpath, ".Map.Gbx") || strcasestr(winpath, "FileList") || strcasestr(winpath, "MapsGhosts") || strcasestr(winpath, "\\Maps\\")))
         TM_INFO("fs: CreateFile(%s, access %X, disp %u) -> %s", winpath, access, disp, host);
     int flags = 0;
@@ -179,6 +273,19 @@ static uint32_t open_file(const char *winpath, uint32_t access, uint32_t disp, u
     case 5: flags |= O_TRUNC; break;                    /* TRUNCATE_EXISTING */
     }
     struct stat st;
+    if (flags & O_CREAT) tm_path_forget_missing(host);
+    else if (miss && in_game_tree(host)) {
+        /* Known missing below the game folder: no stat(), no open(). Archives with a language
+         * fallback (below) keep the full path. */
+        size_t hl = strlen(host);
+        const char *x = hl > 6 ? host + hl - 6 : host;
+        if (!strcasestr(x, ".forge") && !strcasestr(x, ".dat") && !strcasestr(x, ".fat")) {
+            if ((access & 0x40000000u) != 0 || tm_log_level >= TM_LOG_TRACE)
+                TM_INFO("CreateFile(%s -> %s, acc %X, disp %u) failed: known missing", winpath, host, access, disp);
+            tm_set_last_error((uint32_t)miss);
+            return 0xFFFFFFFFu;
+        }
+    }
     int existed = stat(host, &st) == 0;
     if (existed && S_ISDIR(st.st_mode)) {
         if (attrs & 0x02000000u) { /* FILE_FLAG_BACKUP_SEMANTICS: directory handle */
@@ -527,16 +634,16 @@ static void shim_GetFileInformationByHandle(void) {
 
 static uint32_t get_attrs(const char *winpath) {
     char host[2048]; struct stat st;
-    tm_path_to_host(winpath, host, sizeof host);
-    if (stat(host, &st)) { tm_set_last_error(2); return 0xFFFFFFFFu; }
+    int miss = tm_path_to_host_miss(winpath, host, sizeof host);
+    if ((miss && in_game_tree(host)) || stat(host, &st)) { tm_set_last_error(2); return 0xFFFFFFFFu; }
     return attrs_of(&st);
 }
 static void shim_GetFileAttributesA(void) { RET(get_attrs(ARGS(0)), 1); }
 static void shim_GetFileAttributesW(void) { char p[1024]; RET(get_attrs(tm_w2u(ARG(0), p, sizeof p)), 1); }
 static int fill_attr_data(const char *winpath, uint32_t out) {
     char host[2048]; struct stat st;
-    tm_path_to_host(winpath, host, sizeof host);
-    if (stat(host, &st)) { tm_set_last_error(2); return 0; }
+    int miss = tm_path_to_host_miss(winpath, host, sizeof host);
+    if ((miss && in_game_tree(host)) || stat(host, &st)) { tm_set_last_error(2); return 0; }
     wr32(out, attrs_of(&st));
     uint64_t c = ft_from_ts(st.st_ctim), a = ft_from_ts(st.st_atim), m = ft_from_ts(st.st_mtim);
     memcpy(G2H(out + 4), &c, 8); memcpy(G2H(out + 12), &a, 8); memcpy(G2H(out + 20), &m, 8);
@@ -551,6 +658,7 @@ static void shim_SetFileAttributesW(void) { RET(1, 2); }
 static void shim_CreateDirectoryW(void) {
     char p[1024], host[2048]; tm_w2u(ARG(0), p, sizeof p);
     tm_path_to_host(p, host, sizeof host);
+    tm_path_forget_missing(host);
     mkdirs_parent(host);
     if (mkdir(host, 0755) != 0) { tm_set_last_error(errno == EEXIST ? 183 : win_err(errno)); RET(0, 2); }
     RET(1, 2);
@@ -562,6 +670,7 @@ static int move_file(uint32_t a, uint32_t b, int replace) {
     tm_path_to_host(tm_w2u(a, p, sizeof p), ha, sizeof ha);
     tm_path_to_host(tm_w2u(b, q, sizeof q), hb, sizeof hb);
     if (!replace && stat(hb, &st) == 0) { tm_set_last_error(183); return 0; }
+    tm_path_forget_missing(hb);
     mkdirs_parent(hb);
     if (rename(ha, hb)) { tm_set_last_error(win_err(errno)); return 0; }
     return 1;
@@ -574,6 +683,7 @@ static void shim_CopyFileW(void) {
     tm_path_to_host(tm_w2u(ARG(1), q, sizeof q), hb, sizeof hb);
     if (ARG(2) && stat(hb, &st) == 0) { tm_set_last_error(80); RET(0, 3); }
     FILE *in = fopen(ha, "rb"); if (!in) { tm_set_last_error(2); RET(0, 3); }
+    tm_path_forget_missing(hb);
     mkdirs_parent(hb);
     FILE *out = fopen(hb, "wb"); if (!out) { fclose(in); tm_set_last_error(5); RET(0, 3); }
     char buf[65536]; size_t n;
@@ -675,8 +785,8 @@ static uint32_t find_first(const char *winpat, uint32_t out, int ansi) {
     snprintf(f->pattern, sizeof f->pattern, "%s", bs ? bs + 1 : "*");
     if (!strcmp(f->pattern, "*.*")) strcpy(f->pattern, "*");
     if (bs) *bs = 0;
-    tm_path_to_host(norm, f->dir, sizeof f->dir);
-    f->d = opendir(f->dir);
+    int miss = tm_path_to_host_miss(norm, f->dir, sizeof f->dir);
+    f->d = (miss && in_game_tree(f->dir)) ? NULL : opendir(f->dir);
     if (!f->d || !find_next(f, out)) {
         TM_TRACE("FindFirstFile(%s) -> none (dir %s)", winpat, f->dir);
         find_destroy(&f->o);
@@ -776,6 +886,7 @@ static void shim_FindNextFileA(void) {
 }
 static void shim_CreateDirectoryA(void) {
     char host[2048]; tm_path_to_host(ARGS(0), host, sizeof host);
+    tm_path_forget_missing(host);
     mkdirs_parent(host);
     if (mkdir(host, 0755) != 0) { tm_set_last_error(errno == EEXIST ? 183 : win_err(errno)); RET(0, 2); }
     RET(1, 2);
@@ -786,6 +897,7 @@ static void shim_MoveFileA(void) {
     char ha[2048], hb[2048]; struct stat st;
     tm_path_to_host(ARGS(0), ha, sizeof ha); tm_path_to_host(ARGS(1), hb, sizeof hb);
     if (stat(hb, &st) == 0) { tm_set_last_error(183); RET(0, 2); }
+    tm_path_forget_missing(hb);
     mkdirs_parent(hb);
     if (rename(ha, hb)) { tm_set_last_error(win_err(errno)); RET(0, 2); }
     RET(1, 2);
@@ -795,6 +907,7 @@ static void shim_CopyFileA(void) {
     tm_path_to_host(ARGS(0), ha, sizeof ha); tm_path_to_host(ARGS(1), hb, sizeof hb);
     if (ARG(2) && stat(hb, &st) == 0) { tm_set_last_error(80); RET(0, 3); }
     FILE *in = fopen(ha, "rb"); if (!in) { tm_set_last_error(2); RET(0, 3); }
+    tm_path_forget_missing(hb);
     mkdirs_parent(hb);
     FILE *out = fopen(hb, "wb"); if (!out) { fclose(in); tm_set_last_error(5); RET(0, 3); }
     char buf[65536]; size_t n;

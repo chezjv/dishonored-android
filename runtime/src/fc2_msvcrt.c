@@ -933,6 +933,7 @@ static void shim_vfprintf(void) {
     RETC((uint32_t)n);
 }
 static void ensure_parent_dirs(const char *host) {
+    tm_path_forget_missing(host);   /* every creation of a file or folder comes through here */
     char tmp[2048]; snprintf(tmp, sizeof tmp, "%s", host);
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
@@ -950,7 +951,7 @@ static FILE *crt_fopen_impl(const char *wpath, const char *mode) {
     }
     m[mi] = 0;
     if (!m[0]) strcpy(m, "rb");
-    if (creating) ensure_parent_dirs(host);
+    if (creating) { tm_path_forget_missing(host); ensure_parent_dirs(host); }
     FILE *f = fopen(host, m);
     if (!f) set_crt_errno(errno);
     return f;
@@ -1074,7 +1075,7 @@ static void shim__open(void) {
     if ((wflags & 3) == 1) pflags |= O_WRONLY;
     else if ((wflags & 3) == 2) pflags |= O_RDWR;
     else pflags |= O_RDONLY;
-    if (wflags & 0x0100) { pflags |= O_CREAT; ensure_parent_dirs(host); }
+    if (wflags & 0x0100) { pflags |= O_CREAT; tm_path_forget_missing(host); ensure_parent_dirs(host); }
     if (wflags & 0x0200) pflags |= O_TRUNC;
     if (wflags & 0x0008) pflags |= O_APPEND;
     int fd = open(host, pflags, 0644);
@@ -1141,6 +1142,7 @@ static void shim__fstat64(void) {
 static void shim__chmod(void) { RETC(0); }
 static void shim__mkdir(void) {
     char host[2048]; tm_path_to_host(ARGS(0), host, sizeof host);
+    tm_path_forget_missing(host);
     ensure_parent_dirs(host);
     RETC(mkdir(host, 0755) == 0 ? 0 : (uint32_t)-1);
 }
@@ -1276,7 +1278,7 @@ static void shim_localeconv(void) {
     RETC(lc_va);
 }
 static void shim_remove(void) { char h[2048]; tm_path_to_host(ARGS(0), h, sizeof h); RETC((uint32_t)unlink(h)); }
-static void shim_rename(void) { char a[2048], b[2048]; tm_path_to_host(ARGS(0), a, sizeof a); tm_path_to_host(ARGS(1), b, sizeof b); RETC((uint32_t)rename(a, b)); }
+static void shim_rename(void) { char a[2048], b[2048]; tm_path_to_host(ARGS(0), a, sizeof a); tm_path_to_host(ARGS(1), b, sizeof b); tm_path_forget_missing(b); RETC((uint32_t)rename(a, b)); }
 static void shim__utime64(void) { RETC(0); }
 
 /* ---------------------------------------------------------------- time */
@@ -1581,6 +1583,7 @@ static void shim__wmkdir(void) {
     char wp[2048], host[2048];
     tm_w2u(ARG(0), wp, sizeof wp);
     tm_path_to_host(wp, host, sizeof host);
+    tm_path_forget_missing(host);
     ensure_parent_dirs(host);
     RETC(mkdir(host, 0755) == 0 ? 0 : (uint32_t)-1);
 }

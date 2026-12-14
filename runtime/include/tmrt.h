@@ -282,6 +282,10 @@ int    tm_utf8_to_utf16(const char *s, uint16_t *out, int cap);
 /* ---------------------------------------------------------------- paths/files */
 /* Map a Windows path (ANSI/UTF-8) to a host path. Returns 0 on success. */
 int  tm_path_to_host(const char *winpath, char *out, size_t cap);
+/* Same, but returns 2 / 3 (file / folder on the way not found) when the path is known not to exist. */
+int  tm_path_to_host_miss(const char *winpath, char *out, size_t cap);
+/* A file or folder is about to be created at `host`: drop what was remembered as missing. */
+void tm_path_forget_missing(const char *host);
 void tm_path_set_roots(const char *game_dir, const char *user_dir, const char *temp_dir);
 extern char g_game_dir[1024], g_user_dir[1024], g_temp_dir[1024];
 extern const char *g_win_game_dir;   /* "C:\\AssassinsCreed" */
