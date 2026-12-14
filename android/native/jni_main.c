@@ -66,12 +66,42 @@ static void fatal_hold(const char *why) {
 
 extern const char *acGetVulkanDriverSummary(void);
 
+/* Settings that outlive a launch: <user dir>/env.txt, one NAME=VALUE per line ('#' starts a
+ * comment). Read before anything looks at the environment, so that a switch of the runtime or
+ * of the JIT (TM_PARALLEL_JIT, AC_JIT_STRONGMEM, TM_MISS_CACHE, DISHONORED_UE_LANG, ...) can be
+ * kept on a device without an intent extra on every start. A line of the file wins over the
+ * launcher and over the "env" extra. */
+static char g_env_file_note[512];
+static void load_env_file(const char *user_dir) {
+    char ep[1100]; snprintf(ep, sizeof ep, "%s/env.txt", user_dir);
+    FILE *f = fopen(ep, "r");
+    if (!f) return;
+    char line[1024]; size_t used = 0; int n = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *k = line;
+        while (*k == ' ' || *k == '\t') k++;
+        char *e = k + strlen(k);
+        while (e > k && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+        if (!*k || *k == '#') continue;
+        char *eq = strchr(k, '=');
+        if (!eq || eq == k) continue;
+        *eq = 0;
+        setenv(k, eq + 1, 1);
+        __android_log_print(ANDROID_LOG_INFO, "DishonoredRecomp", "env.txt %s=%s", k, eq + 1);
+        int w = snprintf(g_env_file_note + used, sizeof g_env_file_note - used, "%s%s=%s", n ? " " : "", k, eq + 1);
+        if (w > 0 && (size_t)w < sizeof g_env_file_note - used) used += (size_t)w;
+        n++;
+    }
+    fclose(f);
+}
+
 static void *boot(void *arg) {
     (void)arg;
     tm_path_set_roots(g_paths[1], g_paths[2], g_paths[3]);
     char lp[1100]; snprintf(lp, sizeof lp, "%s/dishonoredrecomp.log", g_paths[2]);
     g_logfile = fopen(lp, "w");
     TM_INFO("%s", acGetVulkanDriverSummary());
+    if (g_env_file_note[0]) TM_INFO("env.txt: %s", g_env_file_note);
     int r = tm_run(g_paths[0]);
     tm_status("Guest entry returned %d", r);
     TM_INFO("Guest entry returned %d — exiting cleanly for restart", r);
@@ -87,6 +117,7 @@ JNIEXPORT void JNICALL Java_ch_plum_dishonoredrecomp_MainActivity_nativeStart(JN
     (void)c;
     jstring s[4] = { exe, game, user, temp };
     for (int i = 0; i < 4; i++) { const char *u = (*env)->GetStringUTFChars(env, s[i], NULL); snprintf(g_paths[i], 1024, "%s", u); (*env)->ReleaseStringUTFChars(env, s[i], u); }
+    load_env_file(g_paths[2]);
     acLoadCustomVulkanDriver(g_paths[3]);
     /* DXVK writes its log and pipeline state cache next to the user data
      * (the process working directory is not writable on Android). */
