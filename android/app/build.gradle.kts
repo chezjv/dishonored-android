@@ -6,11 +6,13 @@ android {
     ndkVersion = "27.3.13750724"
     buildToolsVersion = "35.0.0"
     defaultConfig {
-        applicationId = "ch.plum.dishonoredrecomp"
+        // Fork build: its own application id (and signing key), so that it installs next to
+        // the official release instead of replacing it. The Java package stays the same.
+        applicationId = "ch.plum.dishonoredrecomp.xperia"
         minSdk = 29
         targetSdk = 35
         versionCode = 1
-        versionName = "0.1.0"
+        versionName = "0.1.0-x1"
         ndk { abiFilters += "arm64-v8a" }
     }
     // libdishonoredrecomp.so (clean-room runtime + Lazy JIT or local self-built AOT bundle)
