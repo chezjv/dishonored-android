@@ -14,7 +14,7 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   if docker image inspect fc2-build:1 >/dev/null 2>&1; then
     IMAGE=fc2-build:1
   else
-    docker build --platform linux/amd64 -t "$IMAGE" build
+    docker build --platform linux/amd64 --build-arg BASE="${BASE_IMAGE:-debian:bookworm}" -t "$IMAGE" build
   fi
 fi
 mkdir -p work/home

@@ -1,5 +1,6 @@
 # Build environment for the APK (tools/build_all.sh). Contains no game data.
-FROM debian:bookworm
+ARG BASE=debian:bookworm
+FROM ${BASE}
 RUN apt-get update && apt-get install -y --no-install-recommends \
       python3 python3-pip git ca-certificates curl unzip xz-utils make perl file \
       openjdk-17-jdk-headless glslang-tools spirv-tools gcc libc6-dev \

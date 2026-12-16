@@ -64,6 +64,9 @@ jobs:
           df -h
 
       - name: Build clean-room Lazy JIT APK
+        env:
+          # the same official image from Google's mirror: Docker Hub often refuses shared runners (429)
+          BASE_IMAGE: mirror.gcr.io/library/debian:bookworm
         run: |
           chmod +x build.sh tools/build_lazy_all.sh tools/build_all.sh tools/fetch_deps.sh
           ./build.sh --lazy
