@@ -3015,6 +3015,11 @@ pub fn aarch64_android_isa() -> &'static dyn cranelift_codegen::isa::TargetIsa {
     .as_ref()
 }
 
+fn stores_to_memory(ins: &Instruction) -> bool {
+    ins.op0_kind() == OpKind::Memory
+        && !matches!(ins.mnemonic(), Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push)
+}
+
 /// Instructions whose first operand is memory they only read.
 fn reads_op0_only(m: Mnemonic) -> bool {
     use Mnemonic::*;
@@ -3201,12 +3206,7 @@ pub fn compile_function_for_isa(
                                     && fc == FlowControl::UnconditionalBranch
                                     && !lower.blocks.contains_key(&(ins.near_branch_target() as u32))));
                         lower.sm_block_end(always);
-                    } else if lower.sm_level >= 2
-                        && !lower.sm_pending
-                        && ins.op0_kind() == OpKind::Memory
-                        && !matches!(ins.mnemonic(), Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push)
-                        && !(lower.sm_acq && (reads_op0_only(ins.mnemonic()) || ins.segment_prefix() == Register::FS))
-                    {
+                    } else if lower.sm_level == 2 && !lower.sm_pending && stores_to_memory(ins) {
                         // A float or vector store does not go through write_op_sized: any
                         // instruction with a memory destination outside the stack counts.
                         if !lower.sm_is_stack(ins) {
@@ -3222,6 +3222,19 @@ pub fn compile_function_for_isa(
                 }
                 lower.sm_helper = false;
                 let ended = lower.lower_insn(ins)?;
+                if lower.sm_acq
+                    && !ended
+                    && !lower.sm_pending
+                    && stores_to_memory(ins)
+                    && !reads_op0_only(ins.mnemonic())
+                    && ins.segment_prefix() != Register::FS
+                    && !lower.sm_is_stack(ins)
+                {
+                    // The same, noted after the store: noted before it, as level 2 does, it put a
+                    // barrier in front of the first integer store of every block.
+                    lower.sm_pending = true;
+                    lower.sm_last_valid = false;
+                }
                 if lower.sm_acq && lower.sm_helper && !ended {
                     // the helper read guest memory with plain loads: order them here
                     lower.b.ins().fence();
