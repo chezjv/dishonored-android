@@ -246,7 +246,7 @@ static uint32_t win_err(int e) {
 }
 
 /* ------------------------------------------------------------ file objects */
-typedef struct { tm_object o; int fd; char path[1024]; int is_dir; int overlapped; } tm_file;
+typedef struct { tm_object o; int fd; char path[1024]; int is_dir; int overlapped; int rewrites; } tm_file;   /* rewrites: opened to write a new file */
 /* A saved game being rewritten: the old file is kept as X.sav.prev until the new one is complete and
  * closed, so that a crash in between does not lose it. An X.sav.prev next to an X.sav at start means
  * that the new one was never finished: the old one comes back, the unfinished one becomes X.sav.bad. */
@@ -292,8 +292,7 @@ void tm_restore_interrupted_saves(void) {
 static void file_destroy(tm_object *o) {
     tm_file *f = (tm_file *)o; struct stat st;
     if (f->fd >= 0) {
-        int saved = is_save_file(f->path) && (fcntl(f->fd, F_GETFL) & O_ACCMODE) != O_RDONLY
-                    && fstat(f->fd, &st) == 0 && st.st_size > 0;
+        int saved = f->rewrites && is_save_file(f->path) && fstat(f->fd, &st) == 0 && st.st_size > 0;
         close(f->fd);
         if (saved) save_complete(f->path, (long long)st.st_size);
     }
@@ -348,8 +347,10 @@ static uint32_t open_file(const char *winpath, uint32_t access, uint32_t disp, u
         tm_set_last_error(5); return 0xFFFFFFFFu;
     }
     if (flags & O_CREAT) mkdirs_parent(host);
-    if (existed && (flags & O_CREAT) && (flags & O_TRUNC)) keep_previous_save(host);
+    int kept = existed && (flags & O_TRUNC) && keep_previous_save(host);
+    if (kept) flags |= O_CREAT;
     int fd = open(host, flags | O_CLOEXEC, 0644);
+    if (fd < 0 && kept) { int e = errno; char prev[2100]; snprintf(prev, sizeof prev, "%s.prev", host); rename(prev, host); errno = e; }
     /* Voice archives: the game opens DataPC_StreamedSounds<Eng|Ger|Fre|Ita|Spa...>.forge for the
      * text language; an installation carries only the voices it was bought with. A missing one is
      * replaced by the installed archive (AC_VOICE, e.g. "Ger", else the first one found), so any
@@ -452,6 +453,7 @@ static uint32_t open_file(const char *winpath, uint32_t access, uint32_t disp, u
         return 0xFFFFFFFFu;
     }
     tm_file *f = calloc(1, sizeof *f);
+    f->rewrites = wr && (flags & (O_CREAT | O_TRUNC)) != 0;
     f->o.kind = TMO_FILE; f->o.destroy = file_destroy; f->fd = fd;
     f->overlapped = (attrs & 0x40000000u) != 0;      /* FILE_FLAG_OVERLAPPED: no file pointer, offsets in OVERLAPPED */
     snprintf(f->path, sizeof f->path, "%s", host);
@@ -730,6 +732,21 @@ static int move_file(uint32_t a, uint32_t b, int replace) {
 }
 static void shim_MoveFileW(void) { RET(move_file(ARG(0), ARG(1), 0), 2); }
 static void shim_MoveFileExW(void) { RET(move_file(ARG(0), ARG(1), ARG(2) & 1), 3); }
+/* CopyFile's data part; a saved game at `to` comes back when the copy fails. Returns a Win32 error or 0. */
+static uint32_t copy_to(FILE *in, const char *to) {
+    char buf[65536], prev[2100]; size_t n; int bad = 0, kept = keep_previous_save(to);
+    FILE *out = fopen(to, "wb");
+    uint32_t err = out ? 0 : 5;
+    if (out) {
+        while (!bad && (n = fread(buf, 1, sizeof buf, in)) > 0) bad = fwrite(buf, 1, n, out) != n;
+        bad |= ferror(in) != 0;
+        bad |= fclose(out) != 0;
+        if (bad) err = 112;
+    }
+    if (!err) { drop_previous_save(to); return 0; }
+    if (kept) { snprintf(prev, sizeof prev, "%s.prev", to); rename(prev, to); }
+    return err;
+}
 static void shim_CopyFileW(void) {
     char p[1024], q[1024], ha[2048], hb[2048]; struct stat st;
     tm_path_to_host(tm_w2u(ARG(0), p, sizeof p), ha, sizeof ha);
@@ -738,11 +755,9 @@ static void shim_CopyFileW(void) {
     FILE *in = fopen(ha, "rb"); if (!in) { tm_set_last_error(2); RET(0, 3); }
     tm_path_forget_missing(hb);
     mkdirs_parent(hb);
-    FILE *out = fopen(hb, "wb"); if (!out) { fclose(in); tm_set_last_error(5); RET(0, 3); }
-    char buf[65536]; size_t n;
-    while ((n = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, n, out);
-    fclose(in); fclose(out);
-    drop_previous_save(hb);
+    uint32_t err = copy_to(in, hb);
+    fclose(in);
+    if (err) { tm_set_last_error(err); RET(0, 3); }
     RET(1, 3);
 }
 
@@ -964,11 +979,9 @@ static void shim_CopyFileA(void) {
     FILE *in = fopen(ha, "rb"); if (!in) { tm_set_last_error(2); RET(0, 3); }
     tm_path_forget_missing(hb);
     mkdirs_parent(hb);
-    FILE *out = fopen(hb, "wb"); if (!out) { fclose(in); tm_set_last_error(5); RET(0, 3); }
-    char buf[65536]; size_t n;
-    while ((n = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, n, out);
-    fclose(in); fclose(out);
-    drop_previous_save(hb);
+    uint32_t err = copy_to(in, hb);
+    fclose(in);
+    if (err) { tm_set_last_error(err); RET(0, 3); }
     RET(1, 3);
 }
 static void shim_GetCurrentDirectoryA(void) {

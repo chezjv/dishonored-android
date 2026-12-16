@@ -1101,7 +1101,7 @@ int tm_event_pulse(uint32_t h) {
     if (!o) { tm_set_last_error(6); return 0; }
     tm_sync_lock();
     for (tm_waiter *w = g_sync_waiters; w; w = w->next) {
-        if (w->pulsed) continue;
+        if (w->pulsed || w->wait_all) continue;
         int hit = 0;
         for (int i = 0; !hit && i < w->nkeys; i++) hit = w->keys[i] == o;
         if (!hit) continue;
