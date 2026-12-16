@@ -753,7 +753,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             java.util.Arrays.fill(touchState, 0);
             if (started) sendMergedPad();
         }
-        if (padToggleButton != null) padToggleButton.setAlpha(show ? 1.0f : 0.45f);
+        touchPad.setAlpha(touchAlpha());
+        if (padToggleButton != null) padToggleButton.setAlpha((show ? 1.0f : 0.45f) * touchAlpha());
+    }
+
+    /* Opacity of the touch controls: AC_TOUCH_ALPHA=<10..100> (percent) in <user dir>/env.txt. */
+    private float touchAlphaCached = -1f;
+    private float touchAlpha() {
+        if (touchAlphaCached >= 0f) return touchAlphaCached;
+        float a = 1.0f;
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(new File(userDir(), "env.txt")))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                line = line.trim();
+                if (line.startsWith("AC_TOUCH_ALPHA=")) a = Integer.parseInt(line.substring(15).trim()) / 100.0f;
+            }
+        } catch (Exception ignored) { }
+        touchAlphaCached = Math.max(0.1f, Math.min(1.0f, a));
+        return touchAlphaCached;
     }
 
     @SuppressWarnings("deprecation")

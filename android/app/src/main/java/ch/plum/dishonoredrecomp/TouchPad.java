@@ -21,6 +21,9 @@ import android.view.View;
  *     RB (Block/Choke), L3 (Sprint), D-pad (Quick Slots), BACK (Journal), START (Pause)
  */
 public class TouchPad extends View {
+    /* setAlpha() then blends each shape directly instead of going through an off-screen layer. */
+    @Override public boolean hasOverlappingRendering() { return false; }
+
     public interface Listener {
         void onPad(int buttons, int lt, int rt, int lx, int ly, int rx, int ry);
         void onTap(float nx, float ny);
