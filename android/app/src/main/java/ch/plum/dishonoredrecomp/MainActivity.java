@@ -148,14 +148,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 touchState[4] = lx; touchState[5] = ly; touchState[6] = rx; touchState[7] = ry;
                 sendMergedPad();
             }
-            @Override public void onTap(float nx, float ny) {
-                if (!started) return;
-                ui.removeCallbacks(touchPress); ui.removeCallbacks(touchRelease);
-                touchX = nx; touchY = ny;
-                touchDown = false; touchUpPending = true;
-                nativeMouse(nx, ny, 0, 0);
-                ui.postDelayed(touchPress, 55);
-            }
         });
         touchPad.setVisibility(View.GONE);
         frame.addView(touchPad, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
@@ -254,7 +246,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             @Override public void cancelImport() { GameImporter im = importer; if (im != null) im.cancel(); }
             @Override public void onLanguageChanged(String lang) {
                 S.apply(MainActivity.this, lang);
-                touchPad.refreshLabels();
                 launcher.refreshTexts();
                 refreshLauncher();
             }

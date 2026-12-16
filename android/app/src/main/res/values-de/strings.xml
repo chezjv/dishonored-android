@@ -69,6 +69,4 @@
     <string name="imp_incomplete">"Unvollständiger Import: DishonoredGame/CookedPCConsole oder Engine/Config fehlt."</string>
     <string name="imp_done">"Spieldaten importiert: %1$d Dateien, %2$.1f GB."</string>
     <string name="starting_game">"Dishonored.exe wird gestartet …"</string>
-    <string name="touch_strike">"ANGRIFF"</string>
-    <string name="touch_power">"KRAFT"</string>
 </resources>

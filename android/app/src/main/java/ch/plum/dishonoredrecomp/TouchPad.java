@@ -13,10 +13,10 @@ import android.view.View;
  * On-screen Xbox-style stealth/action gamepad overlay for Dishonored:
  *   - left: floating analog stick (move), wherever the thumb drags in the lower-left area
  *   - right: dragging on free screen turns the camera (right stick); dragging while holding
- *     STRIKE (RT) or POWER (LT) also steers the camera
- *   - smart menu tap-through: short taps anywhere on free screen (not on a button) are forwarded
- *     as Windows mouse clicks so menus can be tapped directly
- *   - Dishonored XInput layout: STRIKE (RT, right hand/sword), POWER (LT, left hand/Blink),
+ *     RT or LT also steers the camera
+ *   - a tap on free screen does nothing: as a mouse click it was an attack during play. Hide the pad
+ *     (icon in the top right corner) to tap menus directly
+ *   - Dishonored XInput layout, named like the game's own prompts: RT (right hand/sword), LT (left hand/Blink),
  *     A (Jump/OK), B (Sneak/Back), X (Interact/Skip), Y (Lean), LB (Quick Wheel),
  *     RB (Block/Choke), L3 (Sprint), D-pad (Quick Slots), BACK (Journal), START (Pause)
  */
@@ -26,7 +26,6 @@ public class TouchPad extends View {
 
     public interface Listener {
         void onPad(int buttons, int lt, int rt, int lx, int ly, int rx, int ry);
-        void onTap(float nx, float ny);
     }
 
     static final int DUP = 0x0001, DDOWN = 0x0002, DLEFT = 0x0004, DRIGHT = 0x0008,
@@ -56,8 +55,8 @@ public class TouchPad extends View {
             new Btn("B", B, true, 0.14f, 0.68f, 0.070f, RED),
             new Btn("X", X, true, 0.45f, 0.68f, 0.070f, BLUE),
             new Btn("Y", Y, true, 0.30f, 0.54f, 0.070f, YELLOW),
-            new Btn(S.t(R.string.touch_strike), RT, true, 0.14f, 0.34f, 0.088f, BRASS),
-            new Btn(S.t(R.string.touch_power), LT, true, 0.36f, 0.30f, 0.072f, BLUE),
+            new Btn("RT", RT, true, 0.14f, 0.34f, 0.088f, BRASS),
+            new Btn("LT", LT, true, 0.36f, 0.30f, 0.072f, BLUE),
             new Btn("RB", RB, true, 0.14f, 0.13f, 0.052f, GREY),
             new Btn("LB", LB, true, 0.36f, 0.11f, 0.052f, GREY),
             new Btn("☰", START, true, 0.62f, 0.08f, 0.046f, GREY),
@@ -71,21 +70,12 @@ public class TouchPad extends View {
             new Btn("▶", DRIGHT, false, 0.33f, 0.22f, 0.048f, GREY),
     };
 
-    void refreshLabels() {
-        for (Btn b : btns) {
-            if (b.bit == RT) b.label = S.t(R.string.touch_strike);
-            else if (b.bit == LT) b.label = S.t(R.string.touch_power);
-        }
-        invalidate();
-    }
-
     private final Listener listener;
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG), ring = new Paint(Paint.ANTI_ALIAS_FLAG), text = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     private int stickPointer = -1, camPointer = -1;
     private int pendingPointer = -1;
     private float pendingX0, pendingY0;
-    private long pendingDownAt;
     private int fireAimPointer = -1;
     private float fireAimX, fireAimY;
     private long fireAimLast;
@@ -138,7 +128,6 @@ public class TouchPad extends View {
                     if (pendingPointer < 0) {
                         pendingPointer = id;
                         pendingX0 = x; pendingY0 = y;
-                        pendingDownAt = e.getEventTime();
                     } else if (stickPointer < 0 && inStickZone(x, y)) {
                         stickPointer = id; stickX0 = stickX = x; stickY0 = stickY = y;
                     } else if (camPointer < 0 && !inStickZone(x, y)) {
@@ -183,13 +172,7 @@ public class TouchPad extends View {
             case MotionEvent.ACTION_POINTER_UP:
             case MotionEvent.ACTION_CANCEL:
                 if (act == MotionEvent.ACTION_CANCEL) { reset(); break; }
-                if (id == pendingPointer) {
-                    pendingPointer = -1;
-                    long held = e.getEventTime() - pendingDownAt;
-                    if (held <= 260 && getWidth() > 0 && getHeight() > 0) {
-                        listener.onTap(e.getX(idx) / getWidth(), e.getY(idx) / getHeight());
-                    }
-                }
+                if (id == pendingPointer) pendingPointer = -1;
                 if (id == stickPointer) stickPointer = -1;
                 if (id == camPointer) { camPointer = -1; camDx = camDy = 0; }
                 if (id == fireAimPointer) { fireAimPointer = -1; if (camPointer < 0) { camDx = camDy = 0; } }

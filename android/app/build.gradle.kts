@@ -11,8 +11,8 @@ android {
         applicationId = "ch.plum.dishonoredrecomp.xperia"
         minSdk = 29
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.1.0-x5"
+        versionCode = 6
+        versionName = "0.1.0-x6"
         ndk { abiFilters += "arm64-v8a" }
     }
     // libdishonoredrecomp.so (clean-room runtime + Lazy JIT or local self-built AOT bundle)

@@ -9,12 +9,15 @@
 #define _GNU_SOURCE
 #include "tmrt.h"
 #include "ac_jit.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -371,10 +374,18 @@ static void st_rs_FileWrite(void) {
         ok = fwrite(G2H(data), 1, len, f) == len && fflush(f) == 0 && fsync(fileno(f)) == 0;
         ok = (fclose(f) == 0) && ok && rename(t, p) == 0;
         if (!ok) unlink(t);
+        else {
+            /* Some Android storage keeps the time of an earlier file of this name. The game reads it
+             * (GetFileTimestamp), so it is set here, with a value and not UTIME_NOW. */
+            struct timespec ts[2];
+            clock_gettime(CLOCK_REALTIME, &ts[0]); ts[1] = ts[0];
+            if (utimensat(AT_FDCWD, p, ts, 0) != 0) TM_INFO("save time of '%s' not set (errno %d)", name, errno);
+        }
     }
     if (held) tm_machine_lock();
     size_t n = strlen(base);
-    if (ok && n > 4 && !strcasecmp(base + n - 4, ".sav")) __atomic_fetch_add(&g_saves_written, 1, __ATOMIC_RELAXED);
+    /* the options are a .sav too, but not a saved game */
+    if (ok && n > 4 && !strcasecmp(base + n - 4, ".sav") && strcasecmp(base, "OPTIONS.sav")) __atomic_fetch_add(&g_saves_written, 1, __ATOMIC_RELAXED);
     TM_INFO("SteamRemoteStorage::FileWrite('%s', %u) -> %s", name, len, ok ? "ok" : "FAILED");
     RET(ok ? 1u : 0u, 3);
 }
