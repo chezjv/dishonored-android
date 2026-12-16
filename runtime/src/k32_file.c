@@ -247,7 +247,58 @@ static uint32_t win_err(int e) {
 
 /* ------------------------------------------------------------ file objects */
 typedef struct { tm_object o; int fd; char path[1024]; int is_dir; int overlapped; } tm_file;
-static void file_destroy(tm_object *o) { tm_file *f = (tm_file *)o; if (f->fd >= 0) close(f->fd); free(f); }
+/* A saved game being rewritten: the old file is kept as X.sav.prev until the new one is complete and
+ * closed, so that a crash in between does not lose it. An X.sav.prev next to an X.sav at start means
+ * that the new one was never finished: the old one comes back, the unfinished one becomes X.sav.bad. */
+static int is_save_file(const char *p) { size_t n = strlen(p); return n > 4 && !strcasecmp(p + n - 4, ".sav"); }
+static int keep_previous_save(const char *host) {
+    struct stat st; char prev[2100];
+    if (!is_save_file(host) || stat(host, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size == 0) return 0;
+    snprintf(prev, sizeof prev, "%s.prev", host);
+    return rename(host, prev) == 0;
+}
+static int delete_host_file(const char *host) { return keep_previous_save(host) ? 0 : unlink(host); }
+/* A complete file is at `host` (written and closed, moved or copied there): the old one is not needed. */
+static void drop_previous_save(const char *host) {
+    char prev[2100];
+    if (!is_save_file(host)) return;
+    snprintf(prev, sizeof prev, "%s.prev", host);
+    unlink(prev);
+}
+static void save_complete(const char *host, long long size) {
+    const char *b = strrchr(host, '/');
+    drop_previous_save(host);
+    TM_INFO("saved game written: %s (%lld bytes)", b ? b + 1 : host, size);
+}
+void tm_restore_interrupted_saves(void) {
+    char dir[2048], prev[2400], sav[2400], bad[2420]; struct stat st; struct dirent *e;
+    const char *env = getenv("DISHONORED_SAVES_DIR");
+    if (env && *env) snprintf(dir, sizeof dir, "%s", env);
+    else snprintf(dir, sizeof dir, "%s/Users/Player/Documents/My Games/Dishonored/DishonoredGame/SaveData", g_user_dir);
+    DIR *d = opendir(dir);
+    if (!d) return;
+    while ((e = readdir(d))) {
+        size_t n = strlen(e->d_name);
+        if (n < 10 || n > 250 || strcasecmp(e->d_name + n - 9, ".sav.prev")) continue;
+        snprintf(prev, sizeof prev, "%s/%s", dir, e->d_name);
+        snprintf(sav, sizeof sav, "%s/%.*s", dir, (int)(n - 5), e->d_name);
+        snprintf(bad, sizeof bad, "%s.bad", sav);
+        if (stat(sav, &st) != 0) continue;            /* deleted, most likely by the player: leave the copy alone */
+        if (rename(sav, bad) == 0 && rename(prev, sav) == 0)
+            TM_WARN("interrupted save undone: %.*s is back", (int)(n - 5), e->d_name);
+    }
+    closedir(d);
+}
+static void file_destroy(tm_object *o) {
+    tm_file *f = (tm_file *)o; struct stat st;
+    if (f->fd >= 0) {
+        int saved = is_save_file(f->path) && (fcntl(f->fd, F_GETFL) & O_ACCMODE) != O_RDONLY
+                    && fstat(f->fd, &st) == 0 && st.st_size > 0;
+        close(f->fd);
+        if (saved) save_complete(f->path, (long long)st.st_size);
+    }
+    free(f);
+}
 
 /* TM_FS_LOG=1 (diagnostics): log every directory search and every open of a map, ghost or
  * file list, to find out where the game looks for things. */
@@ -297,6 +348,7 @@ static uint32_t open_file(const char *winpath, uint32_t access, uint32_t disp, u
         tm_set_last_error(5); return 0xFFFFFFFFu;
     }
     if (flags & O_CREAT) mkdirs_parent(host);
+    if (existed && (flags & O_CREAT) && (flags & O_TRUNC)) keep_previous_save(host);
     int fd = open(host, flags | O_CLOEXEC, 0644);
     /* Voice archives: the game opens DataPC_StreamedSounds<Eng|Ger|Fre|Ita|Spa...>.forge for the
      * text language; an installation carries only the voices it was bought with. A missing one is
@@ -664,7 +716,7 @@ static void shim_CreateDirectoryW(void) {
     RET(1, 2);
 }
 static void shim_RemoveDirectoryW(void) { char p[1024], host[2048]; tm_path_to_host(tm_w2u(ARG(0), p, sizeof p), host, sizeof host); if (rmdir(host)) { tm_set_last_error(win_err(errno)); RET(0, 1); } RET(1, 1); }
-static void shim_DeleteFileW(void) { char p[1024], host[2048]; tm_path_to_host(tm_w2u(ARG(0), p, sizeof p), host, sizeof host); if (unlink(host)) { tm_set_last_error(win_err(errno)); RET(0, 1); } RET(1, 1); }
+static void shim_DeleteFileW(void) { char p[1024], host[2048]; tm_path_to_host(tm_w2u(ARG(0), p, sizeof p), host, sizeof host); if (delete_host_file(host)) { tm_set_last_error(win_err(errno)); RET(0, 1); } RET(1, 1); }
 static int move_file(uint32_t a, uint32_t b, int replace) {
     char p[1024], q[1024], ha[2048], hb[2048]; struct stat st;
     tm_path_to_host(tm_w2u(a, p, sizeof p), ha, sizeof ha);
@@ -673,6 +725,7 @@ static int move_file(uint32_t a, uint32_t b, int replace) {
     tm_path_forget_missing(hb);
     mkdirs_parent(hb);
     if (rename(ha, hb)) { tm_set_last_error(win_err(errno)); return 0; }
+    drop_previous_save(hb);
     return 1;
 }
 static void shim_MoveFileW(void) { RET(move_file(ARG(0), ARG(1), 0), 2); }
@@ -689,6 +742,7 @@ static void shim_CopyFileW(void) {
     char buf[65536]; size_t n;
     while ((n = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, n, out);
     fclose(in); fclose(out);
+    drop_previous_save(hb);
     RET(1, 3);
 }
 
@@ -892,7 +946,7 @@ static void shim_CreateDirectoryA(void) {
     RET(1, 2);
 }
 static void shim_RemoveDirectoryA(void) { char host[2048]; tm_path_to_host(ARGS(0), host, sizeof host); if (rmdir(host)) { tm_set_last_error(win_err(errno)); RET(0, 1); } RET(1, 1); }
-static void shim_DeleteFileA(void) { char host[2048]; tm_path_to_host(ARGS(0), host, sizeof host); if (unlink(host)) { tm_set_last_error(win_err(errno)); RET(0, 1); } RET(1, 1); }
+static void shim_DeleteFileA(void) { char host[2048]; tm_path_to_host(ARGS(0), host, sizeof host); if (delete_host_file(host)) { tm_set_last_error(win_err(errno)); RET(0, 1); } RET(1, 1); }
 static void shim_MoveFileA(void) {
     char ha[2048], hb[2048]; struct stat st;
     tm_path_to_host(ARGS(0), ha, sizeof ha); tm_path_to_host(ARGS(1), hb, sizeof hb);
@@ -900,6 +954,7 @@ static void shim_MoveFileA(void) {
     tm_path_forget_missing(hb);
     mkdirs_parent(hb);
     if (rename(ha, hb)) { tm_set_last_error(win_err(errno)); RET(0, 2); }
+    drop_previous_save(hb);
     RET(1, 2);
 }
 static void shim_CopyFileA(void) {
@@ -913,6 +968,7 @@ static void shim_CopyFileA(void) {
     char buf[65536]; size_t n;
     while ((n = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, n, out);
     fclose(in); fclose(out);
+    drop_previous_save(hb);
     RET(1, 3);
 }
 static void shim_GetCurrentDirectoryA(void) {

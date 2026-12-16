@@ -44,7 +44,31 @@ const ALL_ARITH_FLAGS: u32 =
 /// * 2: level 1, blocks that may have stored a float or a vector count too, and a barrier at
 ///      every guest call and return, which also orders the loads of a callee after those of
 ///      its caller (and the reverse).
+///
+/// These barriers are emitted as two consecutive `fence`s, which `relax_fences` turns into
+/// `dmb ishld; dmb ishst`: together they order everything but a store before a later load,
+/// which x86 does not order either, and cost a third less than `dmb ish`. `mfence` and the
+/// like stay single full barriers.
 static STRONGMEM_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+const DMB_ISH: u32 = 0xD503_3BBF;
+const DMB_ISHLD: u32 = 0xD503_39BF;
+const DMB_ISHST: u32 = 0xD503_3ABF;
+
+/// Rewrite each pair of consecutive full barriers (see `set_strongmem_level`).
+fn relax_fences(code: &mut [u8]) {
+    let word = |c: &[u8], i: usize| u32::from_le_bytes(c[i..i + 4].try_into().unwrap());
+    let mut i = 0;
+    while i + 8 <= code.len() {
+        if word(code, i) == DMB_ISH && word(code, i + 4) == DMB_ISH {
+            code[i..i + 4].copy_from_slice(&DMB_ISHLD.to_le_bytes());
+            code[i + 4..i + 8].copy_from_slice(&DMB_ISHST.to_le_bytes());
+            i += 8;
+        } else {
+            i += 4;
+        }
+    }
+}
 
 pub fn set_strongmem_level(level: u32) {
     STRONGMEM_LEVEL.store(level.min(2), std::sync::atomic::Ordering::Relaxed);
@@ -781,11 +805,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
         let same_object = self.sm_last_valid && base != Register::None && base == self.sm_last_base;
         if self.sm_pending && !same_object {
-            self.b.ins().fence();
+            self.sm_fence();
         }
         self.sm_pending = true;
         self.sm_last_base = base;
         self.sm_last_valid = true;
+    }
+
+    fn sm_fence(&mut self) {
+        self.b.ins().fence();
+        self.b.ins().fence();
     }
 
     /// Strong memory ordering: called before a guest instruction that leaves the straight line
@@ -795,7 +824,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             return;
         }
         if self.sm_pending || always {
-            self.b.ins().fence();
+            self.sm_fence();
         }
         self.sm_pending = false;
         self.sm_last_valid = false;
@@ -1486,8 +1515,18 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 Ok(false)
             }
             Mnemonic::Pushfd | Mnemonic::Pushf => {
+                // The ID flag (bit 21) is not a tracked flag: POPFD leaves it in c_flag_k and the
+                // flush below rebuilds that word from the arithmetic flags alone. Carry it over,
+                // otherwise the classic CPUID-presence test (toggle bit 21 with POPFD, read it
+                // back with PUSHFD) concludes that the CPU has no CPUID. bink2w32.dll does that
+                // test, then finds no MMX/SSE2 colour converter and BinkCopyToBuffer writes
+                // nothing: every Bink video stays black.
+                let old = self.b.ins().load(types::I32, mf_trusted(), self.cpu, OFF_EFLAGS);
+                let id = self.b.ins().band_imm(old, 0x0020_0000);
                 self.flush_eflags_to_cpu();
                 let fl = self.b.ins().load(types::I32, mf_trusted(), self.cpu, OFF_EFLAGS);
+                let fl = self.b.ins().bor(fl, id);
+                self.b.ins().store(mf_trusted(), fl, self.cpu, OFF_EFLAGS);
                 let fl = self.b.ins().bor_imm(fl, 0x202); // reserved bit 1 + IF
                 if m == Mnemonic::Pushf {
                     self.push16(fl);
@@ -3049,7 +3088,11 @@ pub fn compile_function_for_isa(
                 }
             }
         }
-        (compiled.code_buffer().to_vec(), raw_relocs)
+        let mut bytes = compiled.code_buffer().to_vec();
+        if cfg!(target_arch = "aarch64") {
+            relax_fences(&mut bytes);
+        }
+        (bytes, raw_relocs)
     };
 
     let relocs: Vec<(u32, u16)> = raw_relocs

@@ -168,9 +168,10 @@ static void shim_GetConsoleScreenBufferInfo(void) {
 
 /* USER32 extras */
 static uint32_t g_capture_hwnd = 0;
+uint32_t tm_call_wndproc(uint32_t proc, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
 static void shim_CallWindowProcW(void) {
     uint32_t fn = ARG(0), hwnd = ARG(1), msg = ARG(2), wp = ARG(3), lp = ARG(4);
-    uint32_t r = (fn && fn != 0xFFFF0000u) ? tm_call_guest(fn, 4, hwnd, msg, wp, lp) : 0;
+    uint32_t r = (fn && fn != 0xFFFF0000u) ? tm_call_wndproc(fn, hwnd, msg, wp, lp) : 0;
     RET(r, 5);
 }
 static void shim_SetActiveWindow(void)  { RET(ARG(0), 1); }
@@ -339,10 +340,11 @@ static void st_rs_FileWrite(void) {
     const char *name = ARGS(0); uint32_t data = ARG(1), len = ARG(2);
     if (!name || !data) RET(0, 3);
     char p[1400]; steam_save_path(name, p, sizeof p);
-    FILE *f = fopen(p, "wb");
+    char t[1410]; snprintf(t, sizeof t, "%s.tmp", p);     /* the old file stays until the new one is complete */
+    FILE *f = fopen(t, "wb");
     if (!f) RET(0, 3);
     size_t w = fwrite(G2H(data), 1, len, f);
-    fclose(f);
+    if (fclose(f) != 0 || w != len || rename(t, p) != 0) { unlink(t); w = (size_t)len + 1; }
     TM_INFO("SteamRemoteStorage::FileWrite('%s', %u) -> %s", name, len, w == len ? "ok" : "short");
     RET(w == len ? 1u : 0u, 3);
 }

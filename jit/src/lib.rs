@@ -294,7 +294,7 @@ pub unsafe extern "C" fn ac_jit_init(
     };
     lower::set_strongmem_level(strongmem);
     eprintln!("ac_jit strong memory ordering level {strongmem} (parallel guest threads: {parallel})");
-    let sha16 = if strongmem == 0 { sha16 } else { format!("{sha16}-sm{strongmem}") };
+    let sha16 = if strongmem == 0 { sha16 } else { format!("{sha16}-sm{strongmem}r") };
 
     let aot_ptr = AOT_BUNDLE_PTR.load(Ordering::Acquire);
     let aot_len = AOT_BUNDLE_LEN.load(Ordering::Acquire);

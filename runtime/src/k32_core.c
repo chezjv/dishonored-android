@@ -275,8 +275,12 @@ static void shim_RaiseException(void) {
          * purely for a debugger. Without one the handler swallows it, which is
          * exactly a return from here. */
         uint32_t info = ARG(3);
-        if (rd32(info) == 0x1000) TM_INFO("thread %u named '%s'", rd32(info + 8) == 0xFFFFFFFFu ? tm_thread_id() : rd32(info + 8),
-                                          rd32(info + 4) ? (const char *)G2H(rd32(info + 4)) : "");
+        if (rd32(info) == 0x1000) {
+            uint32_t tid = rd32(info + 8) == 0xFFFFFFFFu ? tm_thread_id() : rd32(info + 8);
+            const char *nm = rd32(info + 4) ? (const char *)G2H(rd32(info + 4)) : "";
+            TM_INFO("thread %u named '%s'", tid, nm);
+            tm_thread_set_host_name(tid, nm);
+        }
         RET(0, 4);
     }
     if (ARG(0) == 0xE06D7363u && ARG(2) >= 3 && ARG(3)) {
@@ -378,7 +382,7 @@ static void shim_GetSystemTimeAsFileTime(void) { uint64_t t = filetime_now(); me
  * to float.) */
 static uint64_t guest_uptime_ns(void) {
     static uint64_t origin; static int mode = -1;
-    uint64_t now = tm_now_ns();
+    uint64_t now = tm_now_ns_fast();
     if (mode < 0) {
         const char *e = getenv("TM_TIME_BASE");
         mode = e && !strcmp(e, "boot") ? 0 : 1;
@@ -536,7 +540,7 @@ static void shim_CreateSemaphoreExW(void) { char n[256]; RET(create_named(ARG(3)
 static void shim_SetEvent(void) {
     tm_object *o = tm_handle_get(ARG(0), TMO_EVENT);
     if (!o) { tm_set_last_error(ERROR_INVALID_HANDLE); RET(0, 1); }
-    tm_sync_lock(); o->signaled = 1; tm_sync_wake(o); tm_sync_unlock();
+    tm_event_set(o);
     RET(1, 1);
 }
 static void shim_ResetEvent(void) {
@@ -625,7 +629,14 @@ uint32_t tm_wait_multiple(uint32_t n, const uint32_t *hs, int all, uint32_t ms) 
             tm_sync_lock();
             continue;
         }
-        if (!tm_sync_wait_keys((const void *const *)objs, (int)n, ms, start)) { /* timed out: one last check */
+        tm_sync_set_wait_all(all);
+        int woke = tm_sync_wait_keys((const void *const *)objs, (int)n, ms, start);
+        const void *pulse = tm_sync_take_pulse();
+        if (pulse && !all) {              /* released by PulseEvent or SetEvent: the wait is satisfied whatever the event's state now */
+            for (uint32_t i = 0; i < n; i++) if (objs[i] == pulse) { result = i; break; }
+            if (result != WAIT_TIMEOUT) break;
+        }
+        if (!woke) { /* timed out: one last check */
             if (!all) { for (uint32_t i = 0; i < n; i++) if (objs[i] && try_acquire(objs[i])) { result = i; break; } }
             break;
         }

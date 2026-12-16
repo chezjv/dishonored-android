@@ -17,6 +17,8 @@
 #define __USE_GNU 1
 #include <dlfcn.h>
 #include <unistd.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
 
 /* ------------------------------------------------ guest machine state */
 #ifdef RECOMP_CPU_STRUCT
@@ -582,6 +584,8 @@ typedef struct tm_waiter {
     const void *const *keys;      /* sync waits: what the thread waits for; none = any wake */
     int nkeys;
     int granted;                  /* machine lock: ownership was handed to this waiter */
+    const void *pulsed;           /* sync waits: the event whose PulseEvent or SetEvent released this waiter */
+    int wait_all;                 /* sync waits: WaitForMultipleObjects(all), never released by one event alone */
 } tm_waiter;
 static __thread tm_waiter t_waiter;
 static __thread char t_waiter_init;
@@ -593,6 +597,38 @@ static tm_waiter *waiter_self(void) {
         t_waiter_init = 1;
     }
     return &t_waiter;
+}
+
+/* Parallel JIT: the machine lock only guards the shims, held for a microsecond or so at a time, thousands of
+ * times per frame by the render thread. With a plain mutex every meeting of two threads put one to sleep and
+ * cost the other a wake-up system call (7 % of the render thread). Wait a moment first, sleep only then.
+ * g_spin_state: 0 free, 1 held, 2 held and somebody may sleep. AC_NO_SPIN_LOCK=1 gives the mutex back. */
+static int g_spin_state;
+static int spin_on(void) {
+    static int v = -1;
+    if (__builtin_expect(v < 0, 0)) { const char *e = getenv("AC_NO_SPIN_LOCK"); v = !(e && *e && strcmp(e, "0")); }
+    return v;
+}
+static inline void spin_pause(void) {
+#ifdef __aarch64__
+    __asm__ volatile("isb" ::: "memory");         /* a few dozen cycles; `yield` does nothing on these cores */
+#endif
+}
+static void spin_lock(void) {
+    int s = 0;
+    if (__atomic_compare_exchange_n(&g_spin_state, &s, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    for (int i = 0; i < 200; i++) {
+        spin_pause();
+        if (__atomic_load_n(&g_spin_state, __ATOMIC_RELAXED)) continue;
+        s = 0;
+        if (__atomic_compare_exchange_n(&g_spin_state, &s, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    }
+    while (__atomic_exchange_n(&g_spin_state, 2, __ATOMIC_ACQUIRE))
+        syscall(SYS_futex, &g_spin_state, FUTEX_WAIT_PRIVATE, 2, NULL, NULL, 0);
+}
+static void spin_unlock(void) {
+    if (__atomic_exchange_n(&g_spin_state, 0, __ATOMIC_RELEASE) == 2)
+        syscall(SYS_futex, &g_spin_state, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
 }
 
 static pthread_mutex_t g_mach_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -617,7 +653,7 @@ void tm_machine_lock(void) {
     if (t_holds) tm_fatal("machine lock re-entered");
 #ifdef AC_LAZY_JIT
     if (tm_parallel_jit_enabled()) {
-        pthread_mutex_lock(&g_mach_mu);
+        if (spin_on()) spin_lock(); else pthread_mutex_lock(&g_mach_mu);
         t_holds = 1;
         return;
     }
@@ -642,7 +678,7 @@ void tm_machine_unlock(void) {
     t_holds = 0;
 #ifdef AC_LAZY_JIT
     if (tm_parallel_jit_enabled()) {
-        pthread_mutex_unlock(&g_mach_mu);
+        if (spin_on()) spin_unlock(); else pthread_mutex_unlock(&g_mach_mu);
         return;
     }
 #endif
@@ -834,6 +870,24 @@ uint64_t tm_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+/* The same clock for the game's own time calls, which it makes thousands of times per frame: between two real
+ * readings (15 ms apart at most, per thread) the processor's counter gives the time since the last one. */
+uint64_t tm_now_ns_fast(void) {
+#ifdef __aarch64__
+    static __thread uint64_t t_c0, t_ns0, t_last;
+    static uint64_t freq;
+    uint64_t c, f = __atomic_load_n(&freq, __ATOMIC_RELAXED);
+    if (!f) { __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); __atomic_store_n(&freq, f, __ATOMIC_RELAXED); }
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(c) :: "memory");
+    if (f < 1000000 || !t_ns0 || c - t_c0 > f / 64) { t_ns0 = tm_now_ns(); t_c0 = c; }
+    uint64_t ns = t_ns0 + (c - t_c0) * 1000000000ull / (f ? f : 1);
+    if (ns < t_last) ns = t_last;                 /* never backwards across a new reading */
+    return t_last = ns;
+#else
+    return tm_now_ns();
+#endif
+}
+
 void tm_sync_lock(void) { pthread_mutex_lock(&g_sync_mu); }
 void tm_sync_unlock(void) { pthread_mutex_unlock(&g_sync_mu); }
 
@@ -866,13 +920,46 @@ int tm_sync_wait_keys(const void *const *keys, int nkeys, uint32_t ms, uint64_t 
         ts.tv_sec = deadline / 1000000000ull; ts.tv_nsec = deadline % 1000000000ull;   /* tm_now_ns is CLOCK_MONOTONIC too */
     }
     tm_waiter *w = waiter_self();
-    w->keys = keys; w->nkeys = nkeys;
+    w->keys = keys; w->nkeys = nkeys; w->pulsed = NULL;
     w->next = g_sync_waiters; g_sync_waiters = w;
     int r = timed ? pthread_cond_timedwait(&w->cv, &g_sync_mu, &ts) : pthread_cond_wait(&w->cv, &g_sync_mu);
     for (tm_waiter **pp = &g_sync_waiters; *pp; pp = &(*pp)->next) if (*pp == w) { *pp = w->next; break; }
     return timed && r == ETIMEDOUT ? (tm_now_ns() < deadline) : 1;
 }
 int tm_sync_wait(uint32_t ms, uint64_t start_ns) { return tm_sync_wait_keys(NULL, 0, ms, start_ns); }
+/* Caller holds the sync mutex, after tm_sync_wait_keys: the event that released this
+ * thread with PulseEvent during that wait, or NULL. */
+const void *tm_sync_take_pulse(void) { tm_waiter *w = waiter_self(); const void *p = w->pulsed; w->pulsed = NULL; return p; }
+/* Caller holds the sync mutex, before tm_sync_wait_keys on kernel objects. */
+void tm_sync_set_wait_all(int all) { waiter_self()->wait_all = all; }
+
+/* SetEvent as Windows does it: the threads waiting at this instant are released by the call
+ * itself, whatever happens to the event afterwards. The game signals "texture update done" to
+ * its file streaming thread with Trigger() immediately followed by Reset(); as long as a
+ * release was only a flag that the waiter read once it ran, the reset nearly always came first
+ * and the waiter slept on, for up to 20 s with the streaming lock held: textures stayed
+ * blurred for most of a minute after a load. Manual reset: every waiter present is released
+ * and the event stays signaled. Auto reset: one waiter present takes the signal, and only
+ * when there is none does the event become signaled. TM_SYNC_LEGACY=1 keeps the old way. */
+void tm_event_set(tm_object *o) {
+    tm_sync_lock();
+    if (tm_sync_legacy < 0) { const char *e = getenv("TM_SYNC_LEGACY"); tm_sync_legacy = e && *e == '1'; }
+    if (tm_sync_legacy) { o->signaled = 1; tm_sync_wake(o); tm_sync_unlock(); return; }
+    tm_waiter *taker = NULL;
+    for (tm_waiter *w = g_sync_waiters; w; w = w->next) {
+        if (w->pulsed || w->wait_all) continue;
+        int hit = 0;
+        for (int i = 0; !hit && i < w->nkeys; i++) hit = w->keys[i] == o;
+        if (!hit) continue;
+        w->pulsed = o;
+        taker = w;
+        if (!o->manual_reset) break;
+    }
+    if (o->manual_reset) { o->signaled = 1; tm_sync_wake(o); }
+    else if (taker) pthread_cond_signal(&taker->cv);
+    else { o->signaled = 1; tm_sync_wake(o); }
+    tm_sync_unlock();
+}
 
 /* ------------------------------------------------ handle table */
 #define TM_MAX_HANDLES 65536
@@ -1003,15 +1090,26 @@ int tm_u2w(const char *s, uint32_t wva, int cap_chars) {
     return n;
 }
 
-/* PulseEvent: release the current waiters, then leave the event non-signaled. Waiters
- * re-check after waking, so an auto-reset event lets one through and a manual-reset
- * event lets through whoever runs before the reset - the documented (unreliable)
- * semantics of PulseEvent. */
+/* PulseEvent: release the threads waiting on the event right now (all of them for a
+ * manual-reset event, one for an auto-reset event) and leave it non-signaled. The
+ * release is handed to each waiter directly. It used to be "signal, yield, reset",
+ * which a waiter on another core lost nearly every time (it woke after the reset and
+ * went back to sleep): the game's file streaming, woken through FEvent::Pulse, then
+ * only advanced when something else happened to wake it. */
 int tm_event_pulse(uint32_t h) {
     tm_object *o = tm_handle_get(h, TMO_EVENT);
     if (!o) { tm_set_last_error(6); return 0; }
-    tm_sync_lock(); o->signaled = 1; tm_sync_wake(o); tm_sync_unlock();
-    sched_yield();
-    tm_sync_lock(); o->signaled = 0; tm_sync_unlock();
+    tm_sync_lock();
+    for (tm_waiter *w = g_sync_waiters; w; w = w->next) {
+        if (w->pulsed) continue;
+        int hit = 0;
+        for (int i = 0; !hit && i < w->nkeys; i++) hit = w->keys[i] == o;
+        if (!hit) continue;
+        w->pulsed = o;
+        pthread_cond_signal(&w->cv);
+        if (!o->manual_reset) break;
+    }
+    o->signaled = 0;
+    tm_sync_unlock();
     return 1;
 }
