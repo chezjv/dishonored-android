@@ -206,7 +206,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             OpKind::Register => self.read_xmm_f32(xmm_index(ins.op_register(op)).unwrap()),
             OpKind::Memory => {
                 let ptr = self.mem_host_ptr(ins);
-                self.b.ins().load(types::F32, mf_xmm(), ptr, 0)
+                let acq = self.sm_acquires(ins);
+                self.guest_load(types::F32, ptr, acq)
             }
             _ => self.b.ins().f32const(0.0),
         }
@@ -217,7 +218,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             OpKind::Register => self.read_xmm_f64(xmm_index(ins.op_register(op)).unwrap()),
             OpKind::Memory => {
                 let ptr = self.mem_host_ptr(ins);
-                self.b.ins().load(types::F64, mf_xmm(), ptr, 0)
+                let acq = self.sm_acquires(ins);
+                self.guest_load(types::F64, ptr, acq)
             }
             _ => self.b.ins().f64const(0.0),
         }
@@ -361,22 +363,25 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.x87_recenter_if(need_rec, nsp);
     }
 
-    fn x87_load_mem_fp(&mut self, ea: Value, width: u32) -> Value {
+    fn x87_load_mem_fp(&mut self, ea: Value, width: u32, acq: bool) -> Value {
         let ptr = self.guest_to_host(ea);
         if width == 4 {
-            let f = self.b.ins().load(types::F32, mf_xmm(), ptr, 0);
+            let f = self.guest_load(types::F32, ptr, acq);
             self.b.ins().fpromote(types::F64, f)
         } else {
-            self.b.ins().load(types::F64, mf_xmm(), ptr, 0)
+            self.guest_load(types::F64, ptr, acq)
         }
     }
 
-    fn x87_load_mem_int(&mut self, ea: Value, width: u32) -> Value {
+    fn x87_load_mem_int(&mut self, ea: Value, width: u32, acq: bool) -> Value {
         let ptr = self.guest_to_host(ea);
-        let iv = if width == 2 {
+        let iv = if width == 2 && acq {
+            let v = self.b.ins().atomic_load(types::I16, mf_xmm(), ptr);
+            self.b.ins().sextend(types::I32, v)
+        } else if width == 2 {
             self.b.ins().sload16(types::I32, mf_xmm(), ptr, 0)
         } else {
-            self.b.ins().load(types::I32, mf_xmm(), ptr, 0)
+            self.guest_load(types::I32, ptr, acq)
         };
         self.b.ins().fcvt_from_sint(types::F64, iv)
     }
@@ -463,11 +468,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
         }
 
+        let acq = is_mem && self.sm_acquires(ins);
+
         // Fast native Cranelift IR lowering for hot x87 instructions (zero FFI calls).
         match m {
             Mnemonic::Fld if !is_mem || mem_w == 4 || mem_w == 8 => {
                 let v = if is_mem {
-                    self.x87_load_mem_fp(ea, mem_w)
+                    self.x87_load_mem_fp(ea, mem_w, acq)
                 } else {
                     self.x87_read_st(sti)
                 };
@@ -490,7 +497,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 return Ok(true);
             }
             Mnemonic::Fild if mem_w == 2 || mem_w == 4 => {
-                let v = self.x87_load_mem_int(ea, mem_w);
+                let v = self.x87_load_mem_int(ea, mem_w, acq);
                 self.x87_push(v);
                 return Ok(true);
             }
@@ -538,9 +545,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let st0 = self.x87_read_st(0);
                 let (dst_idx, lhs, rhs) = if is_mem {
                     let rhs_m = if is_int {
-                        self.x87_load_mem_int(ea, mem_w)
+                        self.x87_load_mem_int(ea, mem_w, acq)
                     } else {
-                        self.x87_load_mem_fp(ea, mem_w)
+                        self.x87_load_mem_fp(ea, mem_w, acq)
                     };
                     if is_rev {
                         (0u32, rhs_m, st0)
@@ -606,9 +613,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let a = self.x87_read_st(0);
                 let b = if is_mem {
                     if matches!(m, Mnemonic::Ficom | Mnemonic::Ficomp) {
-                        self.x87_load_mem_int(ea, mem_w)
+                        self.x87_load_mem_int(ea, mem_w, acq)
                     } else {
-                        self.x87_load_mem_fp(ea, mem_w)
+                        self.x87_load_mem_fp(ea, mem_w, acq)
                     }
                 } else {
                     self.x87_read_st(sti)
@@ -785,11 +792,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
         let tag = pack_x87(xop, w, st_override.unwrap_or(sti), is_mem, dst_is_sti);
         self.call_x87(tag, ea, sync_eflags, sync_eax);
+        self.sm_helper = acq;
         Ok(true)
     }
 
     fn call_mmx_or_sse(&mut self, helper: HelperId, tag: u32, ea: Value, sync_gpr: Option<usize>, read_gpr: Option<usize>) {
         let touches_xmm = helper == HelperId::SseOp || (helper == HelperId::MmxOp && (tag & 0xFF) >= MMX_MOVDQ2Q);
+        self.sm_helper = true;
         if touches_xmm {
             self.flush_xmms_to_cpu(false);
         }
@@ -1167,7 +1176,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 } else {
                     let d = xmm_index(ins.op0_register()).unwrap();
                     let ptr = self.mem_host_ptr(ins);
-                    let v = self.b.ins().load(types::I64, mf_xmm(), ptr, 0);
+                    let acq = self.sm_acquires(ins);
+                    let v = self.guest_load(types::I64, ptr, acq);
                     self.write_xmm_i64_lane(d, 0, v);
                 }
                 return Ok(true);
@@ -1180,7 +1190,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 } else {
                     let d = xmm_index(ins.op0_register()).unwrap();
                     let ptr = self.mem_host_ptr(ins);
-                    let v = self.b.ins().load(types::I64, mf_xmm(), ptr, 0);
+                    let acq = self.sm_acquires(ins);
+                    let v = self.guest_load(types::I64, ptr, acq);
                     self.write_xmm_i64_lane(d, 1, v);
                 }
                 return Ok(true);
@@ -1222,7 +1233,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     let d = xmm_index(ins.op0_register()).unwrap();
                     let v = if ins.op1_kind() == OpKind::Memory {
                         let ptr = self.mem_host_ptr(ins);
-                        self.b.ins().load(types::I64, mf_xmm(), ptr, 0)
+                        let acq = self.sm_acquires(ins);
+                        self.guest_load(types::I64, ptr, acq)
                     } else {
                         let s = xmm_index(ins.op1_register()).unwrap();
                         self.read_xmm_i64_lane(s, 0)

@@ -240,6 +240,44 @@ pub unsafe extern "C" fn ac_jit_set_aot_bundle(ptr: *const u8, len: usize) {
     AOT_BUNDLE_LEN.store(len, Ordering::Release);
 }
 
+/// FEAT_LRCPC and FEAT_LSE2 ("lrcpc" and "uscat" in /proc/cpuinfo).
+fn cpu_has_rcpc_lse2() -> bool {
+    #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+    {
+        const HWCAP_LRCPC: u64 = 1 << 15;
+        const HWCAP_USCAT: u64 = 1 << 25;
+        let caps = unsafe { libc::getauxval(libc::AT_HWCAP) } as u64;
+        caps & (HWCAP_LRCPC | HWCAP_USCAT) == HWCAP_LRCPC | HWCAP_USCAT
+    }
+    #[cfg(not(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android"))))]
+    {
+        false
+    }
+}
+
+static MISALIGNED_SITES: AtomicU64 = AtomicU64::new(0);
+
+/// SIGBUS with BUS_ADRALN at host address `pc`: when the instruction is a load-acquire of
+/// generated code (strong memory level 3) that met misaligned data, make it a plain load for
+/// good and return 1: the thread can go on at the same instruction. x86 compilers align the
+/// variables threads communicate through, so the order lost at this one place does not matter.
+#[no_mangle]
+pub unsafe extern "C" fn ac_jit_fix_misaligned(pc: usize) -> i32 {
+    let Some(eng) = ENGINE.get() else {
+        return 0;
+    };
+    // already patched by another thread that faulted at the same place: just go on
+    let f = |w| lower::misaligned_load_fixup(w).or(lower::is_fixed_load(w).then_some(w));
+    if !eng.arena.patch_insn(pc, f) {
+        return 0;
+    }
+    let n = MISALIGNED_SITES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        eprintln!("ac_jit: {n} misaligned load(s) patched");
+    }
+    1
+}
+
 /// Initialize the Lazy JIT engine with the main PE32 image (`farcry3.exe`)
 /// and optional persistent on-device cache directory.
 #[no_mangle]
@@ -280,18 +318,21 @@ pub unsafe extern "C" fn ac_jit_init(
 
     // Strong memory ordering (lower::set_strongmem_level). Guest threads that take turns under
     // the machine lock (TM_PARALLEL_JIT=0) need none. In parallel the default is the safest
-    // level; AC_JIT_STRONGMEM=0|1|2 chooses. Each level has its own code cache file.
+    // level; AC_JIT_STRONGMEM=0|1|2|3 chooses. Each level has its own code cache file.
+    // Level 3 is level 2 without most of its barriers; it needs `ldapr` (FEAT_LRCPC), misaligned
+    // atomic loads inside 16 bytes (FEAT_LSE2) and code that can be patched when one crosses.
     let parallel = std::env::var("TM_PARALLEL_JIT").map(|v| !v.starts_with('0')).unwrap_or(true);
     let strongmem = match std::env::var("AC_JIT_STRONGMEM").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
-        Some(n) => n.min(2),
+        Some(n) => n.min(3),
         None => {
             if parallel {
-                2
+                3
             } else {
                 0
             }
         }
     };
+    let strongmem = if strongmem == 3 && !(cpu_has_rcpc_lse2() && eng.arena.can_patch()) { 2 } else { strongmem };
     lower::set_strongmem_level(strongmem);
     eprintln!("ac_jit strong memory ordering level {strongmem} (parallel guest threads: {parallel})");
     let sha16 = if strongmem == 0 { sha16 } else { format!("{sha16}-sm{strongmem}r") };
@@ -394,4 +435,27 @@ pub unsafe extern "C" fn ac_jit_clear_cache(cache_dir: *const c_char) -> i32 {
         return 0;
     };
     DiskCache::clear_dir(dir) as i32
+}
+
+/// The host side the C runtime provides, for `cargo test --lib`.
+#[cfg(test)]
+mod test_host {
+    #[no_mangle]
+    extern "C" fn ac_jit_try_host(_va: u32, _ret: u32, _next: *mut u32) -> i32 {
+        0
+    }
+    #[no_mangle]
+    extern "C" fn ac_jit_resolve_host_shim(_va: u32, _shim: *mut usize, _export: *mut u32) -> i32 {
+        0
+    }
+    #[no_mangle]
+    extern "C" fn ac_jit_invoke_shim(_f: usize) {}
+    #[no_mangle]
+    extern "C" fn ac_jit_is_eh_va(_va: u32) -> i32 {
+        0
+    }
+    #[no_mangle]
+    extern "C" fn ac_jit_fatal_unresolved(va: u32, from: u32) -> ! {
+        panic!("unresolved {va:08x} from {from:08x}")
+    }
 }

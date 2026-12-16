@@ -20,6 +20,7 @@ void ac_jit_call(void *cpu, uintptr_t mem_base, uint32_t target_va, uint32_t exp
 void ac_jit_run_unwrapped(void *cpu, uintptr_t mem_base, uint32_t target_va, uint32_t expected_ret);
 void ac_jit_stats(uint64_t *compiled_out, uint64_t *cached_out);
 int  ac_jit_clear_cache(const char *cache_dir);
+int  ac_jit_fix_misaligned(uintptr_t pc);   /* SIGBUS/BUS_ADRALN at this host address: 1 = patched, go on */
 
 /* Exported by C runtime for Rust JIT callbacks */
 int  ac_jit_try_host(uint32_t va, uint32_t expected_ret, uint32_t *next_va);

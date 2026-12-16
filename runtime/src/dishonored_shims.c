@@ -8,6 +8,7 @@
  */
 #define _GNU_SOURCE
 #include "tmrt.h"
+#include "ac_jit.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -335,18 +336,47 @@ static void st_this_country(void) {
     RET(s, 0);
 }
 
+/* bool GetUserDataFolder(char *buf, int cub): before it writes a saved game, Dishonored asks for this
+ * folder to check the free space of its drive (GetDiskFreeSpaceExW). "false" made it give up without a
+ * word: nothing was ever saved, neither from the menu nor with the quick save. */
+static void st_user_GetUserDataFolder(void) {
+    static const char dir[] = "C:\\Users\\Player\\Documents\\My Games\\Dishonored";
+    uint32_t buf = ARG(0), cub = ARG(1);
+    if (!buf || cub < sizeof dir) RET(0, 2);
+    memcpy(G2H(buf), dir, sizeof dir);
+    RET(1, 2);
+}
+
+/* Saved games completely written so far: the app shows a message. */
+static int g_saves_written;
+int tm_saves_written(void) { return __atomic_load_n(&g_saves_written, __ATOMIC_RELAXED); }
+
+extern int tm_machine_held(void);
+extern int tm_parallel_jit_enabled(void);
+
 /* ISteamRemoteStorage (SDK ~v1.20 / ISteamRemoteStorage008 used by 2012 Dishonored) */
 static void st_rs_FileWrite(void) {
     const char *name = ARGS(0); uint32_t data = ARG(1), len = ARG(2);
     if (!name || !data) RET(0, 3);
     char p[1400]; steam_save_path(name, p, sizeof p);
-    char t[1410]; snprintf(t, sizeof t, "%s.tmp", p);     /* the old file stays until the new one is complete */
+    /* The old file stays until the new one is complete. A name with a leading dot: the list of the
+     * saved games (GetFileCount, GetFileNameAndSize) leaves those out. */
+    char *base = strrchr(p, '/') + 1;
+    char t[1410]; snprintf(t, sizeof t, "%.*s.%s.tmp", (int)(base - p), p, base);
+    /* the game goes on while the storage works */
+    int held = tm_parallel_jit_enabled() && tm_machine_held(), ok = 0;
+    if (held) tm_machine_unlock();
     FILE *f = fopen(t, "wb");
-    if (!f) RET(0, 3);
-    size_t w = fwrite(G2H(data), 1, len, f);
-    if (fclose(f) != 0 || w != len || rename(t, p) != 0) { unlink(t); w = (size_t)len + 1; }
-    TM_INFO("SteamRemoteStorage::FileWrite('%s', %u) -> %s", name, len, w == len ? "ok" : "short");
-    RET(w == len ? 1u : 0u, 3);
+    if (f) {
+        ok = fwrite(G2H(data), 1, len, f) == len && fflush(f) == 0 && fsync(fileno(f)) == 0;
+        ok = (fclose(f) == 0) && ok && rename(t, p) == 0;
+        if (!ok) unlink(t);
+    }
+    if (held) tm_machine_lock();
+    size_t n = strlen(base);
+    if (ok && n > 4 && !strcasecmp(base + n - 4, ".sav")) __atomic_fetch_add(&g_saves_written, 1, __ATOMIC_RELAXED);
+    TM_INFO("SteamRemoteStorage::FileWrite('%s', %u) -> %s", name, len, ok ? "ok" : "FAILED");
+    RET(ok ? 1u : 0u, 3);
 }
 static void st_rs_FileRead(void) {
     const char *name = ARGS(0); uint32_t data = ARG(1), len = ARG(2);
@@ -445,8 +475,86 @@ static void st_us_GetAch(void)  { if (ARG(1)) wr8(ARG(1), 0); RET(1, 2); }
 static uint32_t g_steam_user = 0, g_steam_apps = 0, g_steam_friends = 0, g_steam_stats = 0;
 static uint32_t g_steam_utils = 0, g_steam_rs = 0, g_steam_mm = 0, g_steam_net = 0, g_steam_mms = 0, g_steam_gs = 0;
 
+/* ---------------------------------------------------------------- size of the subtitles
+ * AC_SUBTITLE_SCALE=<50..250> (percent, 100 = as made): the HUD movie is laid out for a television, its
+ * 24-unit font (of 720) is small on a phone. The clip that shows the subtitles is anchored at the bottom
+ * centre of the picture, so a larger _xscale/_yscale makes it grow upwards and to both sides.
+ * The function below is the game's own "show this subtitle" of the HUD: the size is set right before it
+ * runs, on the thread and at the moment the game itself talks to the movie. Addresses of the Steam/GOG
+ * executable, used only when the code found there is the expected one. */
+#define HUD_SET_SUBTITLE  0x00B99690u   /* void __thiscall (text, id) */
+#define GFX_SET_MEMBER    0x00DA6290u   /* bool __thiscall (data, name, GFxValue *, isDisplayObj) */
+#define GFX_GET_MEMBER    0x00DA9470u
+#ifdef AC_LAZY_JIT
+static int g_sub_scale = 100;
+static int gfx_number(uint32_t fn, uint32_t clip, uint32_t name, double *v) {
+    static uint32_t val;                                  /* GFxValue: interface, type (3 = number), double */
+    if (!val) val = tm_galloc(32);
+    wr32(val, 0); wr32(val + 4, fn == GFX_SET_MEMBER ? 3u : 0u); memcpy(G2H(val + 8), v, 8);
+    uint32_t ok = tm_call_guest_this(fn, rd32(clip), 4, rd32(clip + 8), name, val, 1u) & 0xFFu;
+    memcpy(v, G2H(val + 8), 8);
+    return ok && rd32(val + 4) == 3u;
+}
+static void scale_subtitles(uint32_t hud) {
+    static uint32_t names[2]; static int logged;
+    uint32_t p = hud ? rd32(hud + 0x200) : 0;
+    if (!p) return;
+    uint32_t clip = p + 0x1D0;                            /* the GFxValue of the subtitle clip */
+    if (!rd32(clip) || (rd32(clip + 4) & 0x8Fu) != 8u || !rd32(clip + 8)) return;
+    if (!names[0]) { names[0] = tm_gstrdup("_xscale"); names[1] = tm_gstrdup("_yscale"); }
+    double was[2] = { 0, 0 }, now[2] = { 0, 0 };
+    for (int i = 0; i < 2; i++) {
+        if (!gfx_number(GFX_GET_MEMBER, clip, names[i], &was[i])) was[i] = -1;
+        if (was[i] > g_sub_scale - 0.5 && was[i] < g_sub_scale + 0.5) { now[i] = was[i]; continue; }
+        double want = g_sub_scale;
+        gfx_number(GFX_SET_MEMBER, clip, names[i], &want);
+        if (!gfx_number(GFX_GET_MEMBER, clip, names[i], &now[i])) now[i] = -1;
+    }
+    if (logged < 4) { logged++; TM_INFO("subtitles: scale %.0f x %.0f -> %.0f x %.0f", was[0], was[1], now[0], now[1]); }
+}
+static void hud_set_subtitle(void) {
+    uint32_t hud = g_ecx, text = ARG(0), id = ARG(1);
+    int held = tm_parallel_jit_enabled() && tm_machine_held();
+    if (held) tm_machine_unlock();                        /* game code runs outside the machine lock */
+    if (g_sub_scale != 100) scale_subtitles(hud);
+    /* the function itself, past this replacement */
+    uint32_t esp = g_esp, ebp = g_ebp, ebx = g_ebx, esi = g_esi, edi = g_edi, fn = g_cur_func;
+    g_esp -= 4; wr32(g_esp, id);
+    g_esp -= 4; wr32(g_esp, text);
+    g_esp -= 4; wr32(g_esp, RECOMP_RETADDR);
+    g_ecx = hud;
+    if (ac_jit_is_eh_va(HUD_SET_SUBTITLE)) tm_eh_wrap_jit(HUD_SET_SUBTITLE, RECOMP_RETADDR);
+    else ac_jit_run_unwrapped(RECOMP_CPU_GLOBAL, (uintptr_t)g_mem_base, HUD_SET_SUBTITLE, RECOMP_RETADDR);
+    uint32_t r = g_eax;
+    g_esp = esp; g_ebp = ebp; g_ebx = ebx; g_esi = esi; g_edi = edi; g_cur_func = fn;
+    if (held && !tm_machine_held()) tm_machine_lock();
+    RET(r, 2);
+}
+static void subtitles_install(void) {
+    static const struct { uint32_t va; uint8_t code[9]; } sig[3] = {
+        { HUD_SET_SUBTITLE, { 0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0x3B, 0x13, 0xF6 } },
+        { GFX_SET_MEMBER,   { 0x83, 0xEC, 0x10, 0x80, 0x7C, 0x24, 0x20, 0x00, 0x55 } },
+        { GFX_GET_MEMBER,   { 0x83, 0xEC, 0x10, 0x80, 0x7C, 0x24, 0x20, 0x00, 0x55 } },
+    };
+    const char *e = getenv("AC_SUBTITLE_SCALE");
+    int n = e ? atoi(e) : 0;
+    if (n) g_sub_scale = n < 50 ? 50 : n > 250 ? 250 : n;
+    for (int i = 0; i < 3; i++)
+        if (memcmp(G2H(sig[i].va), sig[i].code, sizeof sig[i].code)) {
+            TM_WARN("subtitles: another executable (%08X), size left alone", sig[i].va);
+            return;
+        }
+    /* also at 100 %, so that the translated code kept on disk never calls the function around it */
+    tm_add_override(HUD_SET_SUBTITLE, hud_set_subtitle);
+    TM_INFO("subtitles: %d %%", g_sub_scale);
+}
+#else
+static void subtitles_install(void) { }
+#endif
+
 static void init_steam_objects(void) {
     if (g_steam_user) return;
+    subtitles_install();
     /* ISteamUser (ISteamUser016, ~24 slots) */
     {
         const char *ns[24]; tm_shim_fn fs[24];
@@ -462,7 +570,7 @@ static void init_steam_objects(void) {
         fs[0] = st_this_1_0;          /* GetHSteamUser -> 1 */
         fs[1] = st_this_1_0;          /* BLoggedOn -> true */
         fs[2] = st_this_steamid_sret; /* GetSteamID (sret) */
-        fs[6] = st_this_0_2;          /* GetUserDataFolder(buf, cub) */
+        fs[6] = st_user_GetUserDataFolder;
         fs[17] = st_this_0_2;         /* UserHasLicenseForApp -> k_EUserHasLicenseResultHasLicense (0) */
         g_steam_user = make_vtable_obj("steam.user", ns, fs, 24);
     }

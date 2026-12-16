@@ -245,6 +245,44 @@ impl WxArena {
         })
     }
 
+    /// Can published code still be patched (a writable alias of the executable pages)?
+    pub fn can_patch(&self) -> bool {
+        let mut slabs = self.slabs.lock().unwrap();
+        if slabs.is_empty() {
+            match self.alloc_slab(CHUNK_SIZE) {
+                Ok(s) => slabs.push(s),
+                Err(_) => return false,
+            }
+        }
+        slabs.iter().all(|s| !s.needs_mprotect)
+    }
+
+    /// Replace the instruction at `pc` by what `f` makes of it. False when `pc` is not code of
+    /// this arena or `f` has no replacement. Other threads may be executing the instruction:
+    /// they see the old or the new one. Called from a signal handler, for a fault raised by
+    /// generated code, so the thread cannot be holding the lock already.
+    pub fn patch_insn(&self, pc: usize, f: impl Fn(u32) -> Option<u32>) -> bool {
+        let slabs = self.slabs.lock().unwrap();
+        let Some(s) = slabs.iter().find(|s| {
+            !s.needs_mprotect && pc >= s.rx_base as usize && pc + 4 <= s.rx_base as usize + s.used
+        }) else {
+            return false;
+        };
+        if pc & 3 != 0 {
+            return false;
+        }
+        let off = pc - s.rx_base as usize;
+        unsafe {
+            let rw = &*(s.rw_base.add(off) as *const AtomicU32);
+            let Some(new) = f(rw.load(Ordering::Relaxed)) else {
+                return false;
+            };
+            rw.store(new, Ordering::Relaxed);
+            clear_icache(s.rw_base.add(off), s.rx_base.add(off), 4);
+        }
+        true
+    }
+
     /// Emit machine code bytes aligned to 16 bytes into an executable page without ever
     /// revoking `PROT_EXEC` from previously published functions (multi-core safe).
     pub fn emit(&self, code: &[u8]) -> Result<*const u8, String> {
@@ -298,6 +336,50 @@ impl WxArena {
             end_off
         };
         Ok(dst_rx)
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod tests {
+    use super::*;
+    use crate::lower::{is_fixed_load, misaligned_load_fixup};
+    use std::sync::OnceLock;
+
+    static ARENA: OnceLock<WxArena> = OnceLock::new();
+
+    extern "C" fn on_bus(_sig: libc::c_int, _si: *mut libc::siginfo_t, uc: *mut libc::c_void) {
+        let pc = unsafe { (*(uc as *mut libc::ucontext_t)).uc_mcontext.pc } as usize;
+        let ok = ARENA.get().unwrap().patch_insn(pc, |w| misaligned_load_fixup(w).or(is_fixed_load(w).then_some(w)));
+        if !ok {
+            unsafe { libc::abort() };
+        }
+    }
+
+    /// `ldapr w0, [x0]; ret` on data that crosses a 16-byte boundary: SIGBUS, patch, right value.
+    #[test]
+    fn misaligned_ldapr_is_patched() {
+        let arena = ARENA.get_or_init(WxArena::new);
+        assert!(arena.can_patch());
+        let mut code = Vec::new();
+        for w in [0xB8BF_C000u32, 0xD65F_03C0] {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        let p = arena.emit(&code).unwrap();
+        let f: extern "C" fn(*const u8) -> u32 = unsafe { core::mem::transmute(p) };
+        unsafe {
+            let mut sa: libc::sigaction = core::mem::zeroed();
+            sa.sa_sigaction = on_bus as *const () as usize;
+            sa.sa_flags = libc::SA_SIGINFO;
+            libc::sigaction(libc::SIGBUS, &sa, ptr::null_mut());
+        }
+        #[repr(align(16))]
+        struct A([u8; 64]);
+        let a = A(core::array::from_fn(|i| i as u8));
+        for off in [0usize, 4, 5, 12, 13, 14, 15, 14] {
+            let want = u32::from_le_bytes(a.0[off..off + 4].try_into().unwrap());
+            assert_eq!(f(unsafe { a.0.as_ptr().add(off) }), want, "offset {off}");
+        }
+        assert_eq!(unsafe { *(p as *const u32) }, 0xB940_0000); // ldr w0, [x0]
     }
 }
 

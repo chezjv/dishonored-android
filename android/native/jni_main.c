@@ -43,6 +43,10 @@ static void status_sink(const char *line) {
 }
 
 static void on_signal(int sig, siginfo_t *si, void *uc) {
+    /* a load-acquire of the JIT that met data across a 16-byte boundary (strong memory level 3) */
+#ifdef AC_LAZY_JIT
+    if (sig == SIGBUS && si->si_code == BUS_ADRALN && ac_jit_fix_misaligned((uintptr_t)((ucontext_t *)uc)->uc_mcontext.pc)) return;
+#endif
     (void)uc;
     uintptr_t a = (uintptr_t)si->si_addr, b = (uintptr_t)g_mem_base;
     char msg[256];
@@ -208,6 +212,12 @@ JNIEXPORT void JNICALL Java_ch_plum_dishonoredrecomp_MainActivity_nativeSetSurfa
     }
     ac_d3d9_set_window(w, w != NULL);               /* the DXVK window glue takes its own reference */
     if (w) ANativeWindow_release(w);
+}
+
+int tm_saves_written(void);
+JNIEXPORT jint JNICALL Java_ch_plum_dishonoredrecomp_MainActivity_nativeSavesWritten(JNIEnv *env, jclass c) {
+    (void)env; (void)c;
+    return tm_saves_written();
 }
 
 JNIEXPORT jint JNICALL Java_ch_plum_dishonoredrecomp_MainActivity_nativePresentCount(JNIEnv *env, jclass c) {

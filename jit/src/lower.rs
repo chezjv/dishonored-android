@@ -45,33 +45,133 @@ const ALL_ARITH_FLAGS: u32 =
 ///      every guest call and return, which also orders the loads of a callee after those of
 ///      its caller (and the reverse).
 ///
-/// These barriers are emitted as two consecutive `fence`s, which `relax_fences` turns into
-/// `dmb ishld; dmb ishst`: together they order everything but a store before a later load,
-/// which x86 does not order either, and cost a third less than `dmb ish`. `mfence` and the
-/// like stay single full barriers.
+/// * 3: the guarantees of level 2, with the loads ordered by the load instruction itself
+///      (`ldapr`, ARMv8.3 "RCpc" load-acquire) instead of a barrier after them. An `ldapr` costs
+///      the same as an `ldr` on Cortex-X3/A715, where `dmb ishld` costs 7 to 17 ns: a third to
+///      two thirds of the time of the hot guest functions went into these barriers. What is left
+///      is `dmb ishst` where an earlier store of the block has to be visible first, so a function
+///      that only reads has no barrier at all.
+///      - Loads from the thread's own stack stay plain, unless the function lets a stack address
+///        escape (`SmScan::escape`); pushes and stack stores count as published by the `lea`.
+///      - There is no 128-bit `ldapr`: functions with vector loads (`SmScan::plain`) keep
+///        `dmb ishld` at the places where level 2 has it.
+///      - `ldapr` faults when the data crosses a 16-byte boundary, which x86 allows:
+///        `misaligned_load_fixup` turns the faulting instruction into a plain load.
+///      Needs FEAT_LRCPC and FEAT_LSE2 (see `ac_jit_init`).
+///
+/// The barriers are emitted as runs of `fence`s, which `relax_fences` rewrites: one is
+/// `dmb ishst`, two are `dmb ishld; dmb ishst` (together they order everything but a store
+/// before a later load, which x86 does not order either, and cost a third less than `dmb ish`),
+/// `FULL_FENCES` or more (`mfence` and the like) stay full barriers.
 static STRONGMEM_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 const DMB_ISH: u32 = 0xD503_3BBF;
 const DMB_ISHLD: u32 = 0xD503_39BF;
 const DMB_ISHST: u32 = 0xD503_3ABF;
+const NOP: u32 = 0xD503_201F;
+const FULL_FENCES: usize = 8;
 
-/// Rewrite each pair of consecutive full barriers (see `set_strongmem_level`).
-fn relax_fences(code: &mut [u8]) {
+/// `ldarb`/`ldarh`/`ldar w`/`ldar x` (what Cranelift emits for `atomic_load`), the `ldapr` of the
+/// same size and the plain `ldr` without offset. The registers sit in the same bits of all three.
+const ACQ_LOADS: [(u32, u32, u32); 4] = [
+    (0x08DF_FC00, 0x38BF_C000, 0x3940_0000),
+    (0x48DF_FC00, 0x78BF_C000, 0x7940_0000),
+    (0x88DF_FC00, 0xB8BF_C000, 0xB940_0000),
+    (0xC8DF_FC00, 0xF8BF_C000, 0xF940_0000),
+];
+const ACQ_REGS: u32 = 0x0000_03FF;
+
+/// Rewrite the runs of consecutive barriers (see `set_strongmem_level`) and, with `rcpc`, the
+/// load-acquires. The fences of two guest blocks can follow each other; a branch to the second
+/// block then enters the run in the middle. Only its last two barriers are kept, so whoever
+/// enters before them finds both, and the last one is what a single `fence` asks for.
+fn relax_fences(code: &mut [u8], rcpc: bool) {
     let word = |c: &[u8], i: usize| u32::from_le_bytes(c[i..i + 4].try_into().unwrap());
     let mut i = 0;
-    while i + 8 <= code.len() {
-        if word(code, i) == DMB_ISH && word(code, i + 4) == DMB_ISH {
-            code[i..i + 4].copy_from_slice(&DMB_ISHLD.to_le_bytes());
-            code[i + 4..i + 8].copy_from_slice(&DMB_ISHST.to_le_bytes());
-            i += 8;
-        } else {
-            i += 4;
+    while i + 4 <= code.len() {
+        let w = word(code, i);
+        if w == DMB_ISH {
+            let mut n = 1;
+            while i + 4 * (n + 1) <= code.len() && word(code, i + 4 * n) == DMB_ISH {
+                n += 1;
+            }
+            if n < FULL_FENCES {
+                for k in 0..n {
+                    let b = match n - k {
+                        1 => DMB_ISHST,
+                        2 => DMB_ISHLD,
+                        _ => NOP,
+                    };
+                    code[i + 4 * k..i + 4 * k + 4].copy_from_slice(&b.to_le_bytes());
+                }
+            }
+            i += 4 * n;
+            continue;
         }
+        if rcpc {
+            if let Some(&(_, ldapr, _)) = ACQ_LOADS.iter().find(|l| w & !ACQ_REGS == l.0) {
+                code[i..i + 4].copy_from_slice(&(ldapr | (w & ACQ_REGS)).to_le_bytes());
+            }
+        }
+        i += 4;
+    }
+}
+
+/// The plain load to put in place of an `ldapr` that faulted on misaligned data.
+pub fn misaligned_load_fixup(insn: u32) -> Option<u32> {
+    ACQ_LOADS.iter().find(|l| insn & !ACQ_REGS == l.1).map(|l| l.2 | (insn & ACQ_REGS))
+}
+
+/// Is `insn` what `misaligned_load_fixup` writes?
+pub fn is_fixed_load(insn: u32) -> bool {
+    ACQ_LOADS.iter().any(|l| insn & !ACQ_REGS == l.2)
+}
+
+/// What level 3 has to know about a whole function before its first instruction is lowered.
+struct SmScan {
+    /// The address of a stack slot leaves ESP/EBP: another thread may read or write the stack.
+    escape: bool,
+    /// A vector load from memory that is not the stack: there is no acquire form of it.
+    plain: bool,
+}
+
+impl SmScan {
+    fn of(decoded: &DecodedFunction, frame_ebp: bool) -> SmScan {
+        let is_stack = |ins: &Instruction| {
+            let base = ins.memory_base();
+            base == Register::ESP || (base == Register::EBP && frame_ebp)
+        };
+        // ESP or the frame pointer copied as a value, or the address of a slot (the prologue
+        // `push ebp; mov ebp, esp` and the epilogue `mov esp, ebp` / `lea esp, [...]` do not count)
+        let escape = decoded.instructions.iter().any(|(&va, ins)| {
+            let (m, dst) = (ins.mnemonic(), ins.op0_register());
+            if m == Mnemonic::Lea {
+                return is_stack(ins) && dst != Register::ESP;
+            }
+            if m == Mnemonic::Push {
+                return dst == Register::ESP || (dst == Register::EBP && frame_ebp && va != decoded.entry);
+            }
+            (1..ins.op_count()).any(|op| {
+                ins.op_kind(op) == OpKind::Register
+                    && match ins.op_register(op) {
+                        Register::ESP => !(m == Mnemonic::Mov && dst == Register::EBP && frame_ebp),
+                        Register::EBP => frame_ebp && dst != Register::ESP,
+                        _ => false,
+                    }
+            })
+        });
+        let plain = decoded.instructions.values().any(|ins| {
+            (1..ins.op_count()).any(|op| ins.op_kind(op) == OpKind::Memory)
+                && ins.mnemonic() != Mnemonic::Lea
+                && ins.memory_size().size() > 8
+                && (escape || !is_stack(ins))
+        });
+        SmScan { escape, plain }
     }
 }
 
 pub fn set_strongmem_level(level: u32) {
-    STRONGMEM_LEVEL.store(level.min(2), std::sync::atomic::Ordering::Relaxed);
+    STRONGMEM_LEVEL.store(level.min(3), std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn strongmem_level() -> u32 {
@@ -567,6 +667,12 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) sm_last_base: Register,
     pub(crate) sm_last_valid: bool,
     pub(crate) sm_frame_ebp: bool,
+    /// Level 3 (see `STRONGMEM_LEVEL`), and what the scan of the function says.
+    pub(crate) sm_acq: bool,
+    pub(crate) sm_escape: bool,
+    pub(crate) sm_plain: bool,
+    /// The current instruction went through a helper that reads guest memory with plain loads.
+    pub(crate) sm_helper: bool,
     helper_gvs: [Option<GlobalValue>; HELPER_COUNT],
     pub(crate) sig_call_guest: cranelift_codegen::ir::SigRef,
     pub(crate) sig_jit_fn: cranelift_codegen::ir::SigRef,
@@ -800,7 +906,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             return;
         }
         let base = ins.memory_base();
-        if base == Register::ESP || (base == Register::EBP && self.sm_frame_ebp) {
+        if self.sm_is_stack(ins) || (self.sm_acq && ins.segment_prefix() == Register::FS) {
             return;
         }
         let same_object = self.sm_last_valid && base != Register::None && base == self.sm_last_base;
@@ -812,9 +918,37 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.sm_last_valid = true;
     }
 
+    /// Is the memory operand a slot of the stack frame?
+    pub(crate) fn sm_is_stack(&self, ins: &Instruction) -> bool {
+        let base = ins.memory_base();
+        base == Register::ESP || (base == Register::EBP && self.sm_frame_ebp)
+    }
+
+    /// Level 3: does the load of this memory operand have to be a load-acquire?
+    pub(crate) fn sm_acquires(&self, ins: &Instruction) -> bool {
+        self.sm_acq && ins.segment_prefix() != Register::FS && (self.sm_escape || !self.sm_is_stack(ins))
+    }
+
+    /// Guest load of `ty` (I32, I64, F32, F64), as a load-acquire when `acq`.
+    pub(crate) fn guest_load(&mut self, ty: types::Type, ptr: Value, acq: bool) -> Value {
+        if !acq {
+            return self.b.ins().load(ty, mf_xmm(), ptr, 0);
+        }
+        let int = if ty.bits() == 64 { types::I64 } else { types::I32 };
+        let v = self.b.ins().atomic_load(int, mf_xmm(), ptr);
+        if ty == int {
+            v
+        } else {
+            self.b.ins().bitcast(ty, MachMemFlags::new(), v)
+        }
+    }
+
+    /// Order the stores made so far before the next ones, and the loads before everything after.
     fn sm_fence(&mut self) {
         self.b.ins().fence();
-        self.b.ins().fence();
+        if !self.sm_acq || self.sm_plain {
+            self.b.ins().fence();
+        }
     }
 
     /// Strong memory ordering: called before a guest instruction that leaves the straight line
@@ -949,7 +1083,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.guest_to_host(ea)
     }
 
-    fn load_mem_sized(&mut self, ptr: Value, size: u32) -> Value {
+    fn load_mem_sized(&mut self, ptr: Value, size: u32, acq: bool) -> Value {
+        if acq {
+            let ty = match size {
+                1 => types::I8,
+                2 => types::I16,
+                _ => return self.guest_load(types::I32, ptr, true),
+            };
+            let v = self.b.ins().atomic_load(ty, mf_xmm(), ptr);
+            return self.b.ins().uextend(types::I32, v);
+        }
         match size {
             1 => self.b.ins().uload8(types::I32, mf_xmm(), ptr, 0),
             2 => self.b.ins().uload16(types::I32, mf_xmm(), ptr, 0),
@@ -992,7 +1135,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             OpKind::Register => self.read_reg(ins.op_register(op)),
             OpKind::Memory => {
                 let ptr = self.mem_host_ptr(ins);
-                self.load_mem_sized(ptr, size)
+                let acq = self.sm_acquires(ins);
+                self.load_mem_sized(ptr, size, acq)
             }
             OpKind::Immediate8 => self.b.ins().iconst(types::I32, ins.immediate8() as i64),
             OpKind::Immediate16 => self.b.ins().iconst(types::I32, ins.immediate16() as i64),
@@ -1390,7 +1534,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             | Mnemonic::Prefetchnta
             | Mnemonic::Clflush => Ok(false),
             Mnemonic::Lfence | Mnemonic::Mfence | Mnemonic::Sfence => {
-                self.b.ins().fence();
+                for _ in 0..FULL_FENCES {
+                    self.b.ins().fence(); // a full barrier (see relax_fences)
+                }
                 Ok(false)
             }
 
@@ -1454,7 +1600,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let al = self.read_reg(Register::AL);
                 let ea = self.b.ins().iadd(ebx, al);
                 let ptr = self.guest_to_host(ea);
-                let v = self.b.ins().uload8(types::I32, mf_xmm(), ptr, 0);
+                let acq = self.sm_acq;
+                let v = self.load_mem_sized(ptr, 1, acq);
                 self.write_reg(Register::AL, v);
                 Ok(false)
             }
@@ -2100,6 +2247,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     // movs / stos store through EDI in the helper
                     self.sm_pending = true;
                     self.sm_last_valid = false;
+                    self.sm_helper = true;
                 }
                 self.flush_all_touched_to_cpu();
                 let opv = self.b.ins().iconst(types::I32, op as i64);
@@ -2805,7 +2953,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.b.def_var(self.cf, cf);
             } else {
                 let ptr = self.guest_to_host(ea);
-                let val = self.load_mem_sized(ptr, sz);
+                let acq = self.sm_acquires(ins);
+                let val = self.load_mem_sized(ptr, sz, acq);
                 let sh = self.b.ins().ushr(val, pos);
                 let cf = self.b.ins().band_imm(sh, 1);
                 self.b.def_var(self.cf, cf);
@@ -2864,6 +3013,16 @@ pub fn aarch64_android_isa() -> &'static dyn cranelift_codegen::isa::TargetIsa {
             .expect("failed to build aarch64 TargetIsa")
     })
     .as_ref()
+}
+
+/// Instructions whose first operand is memory they only read.
+fn reads_op0_only(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        m,
+        Mul | Imul | Div | Idiv | Bt | Fld | Fild | Fadd | Fiadd | Fsub | Fisub | Fsubr | Fisubr | Fmul | Fimul
+            | Fdiv | Fidiv | Fdivr | Fidivr | Fcom | Fcomp | Ficom | Ficomp | Fldcw | Ldmxcsr
+    )
 }
 
 /// Compile a decoded x86-32 CFG into position-independent relocatable machine code for `isa`.
@@ -2958,6 +3117,8 @@ pub fn compile_function_for_isa(
                 _ => false,
             }
         };
+        let sm_acq = strongmem_level() >= 3;
+        let scan = if sm_acq { SmScan::of(decoded, sm_frame_ebp) } else { SmScan { escape: false, plain: false } };
         let mut lower = Lowerer {
             b: &mut b,
             cpu,
@@ -2982,6 +3143,10 @@ pub fn compile_function_for_isa(
             sm_last_base: Register::None,
             sm_last_valid: false,
             sm_frame_ebp,
+            sm_acq,
+            sm_escape: scan.escape,
+            sm_plain: scan.plain,
+            sm_helper: false,
             helper_gvs: [None; HELPER_COUNT],
             sig_call_guest,
             sig_jit_fn,
@@ -3026,24 +3191,44 @@ pub fn compile_function_for_isa(
                 if lower.sm_level != 0 {
                     let fc = ins.flow_control();
                     if fc != FlowControl::Next {
+                        // Level 3 orders the loads by themselves: what is left for a call or a
+                        // return is a stack another thread may look at, and the vector loads.
                         let always = lower.sm_level >= 2
-                            && matches!(fc, FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return);
+                            && (!lower.sm_acq || lower.sm_escape || lower.sm_plain)
+                            && (matches!(fc, FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return)
+                                // a jump out of the function (tail call)
+                                || (lower.sm_acq
+                                    && fc == FlowControl::UnconditionalBranch
+                                    && !lower.blocks.contains_key(&(ins.near_branch_target() as u32))));
                         lower.sm_block_end(always);
                     } else if lower.sm_level >= 2
                         && !lower.sm_pending
                         && ins.op0_kind() == OpKind::Memory
                         && !matches!(ins.mnemonic(), Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push)
+                        && !(lower.sm_acq && (reads_op0_only(ins.mnemonic()) || ins.segment_prefix() == Register::FS))
                     {
                         // A float or vector store does not go through write_op_sized: any
                         // instruction with a memory destination outside the stack counts.
-                        let base = ins.memory_base();
-                        if !(base == Register::ESP || (base == Register::EBP && lower.sm_frame_ebp)) {
+                        if !lower.sm_is_stack(ins) {
                             lower.sm_pending = true;
                             lower.sm_last_valid = false;
                         }
+                    } else if lower.sm_acq && ins.mnemonic() == Mnemonic::Lea && lower.sm_is_stack(ins) {
+                        // The address of a stack slot (maybe an argument the caller pushed) is
+                        // about to be published: what was stored there comes first.
+                        lower.sm_pending = true;
+                        lower.sm_last_valid = false;
                     }
                 }
+                lower.sm_helper = false;
                 let ended = lower.lower_insn(ins)?;
+                if lower.sm_acq && lower.sm_helper && !ended {
+                    // the helper read guest memory with plain loads: order them here
+                    lower.b.ins().fence();
+                    lower.b.ins().fence();
+                    lower.sm_pending = false;
+                    lower.sm_last_valid = false;
+                }
                 if ended {
                     terminated = true;
                     break;
@@ -3089,8 +3274,8 @@ pub fn compile_function_for_isa(
             }
         }
         let mut bytes = compiled.code_buffer().to_vec();
-        if cfg!(target_arch = "aarch64") {
-            relax_fences(&mut bytes);
+        if matches!(isa.triple().architecture, target_lexicon::Architecture::Aarch64(_)) {
+            relax_fences(&mut bytes, strongmem_level() >= 3);
         }
         (bytes, raw_relocs)
     };
@@ -3213,6 +3398,39 @@ mod tests {
         assert_eq!(arm_c.bytes.len() % 4, 0);
         // Must have reloc for X87Op helper
         assert!(!arm_c.relocs.is_empty());
+    }
+
+    /// Strong memory level 3: which barriers and load-acquires end up in the ARM64 code.
+    #[test]
+    fn strongmem_level3_barriers() {
+        set_strongmem_level(3);
+        let count = |code: &[u8]| {
+            let (_img, pe) = make_code_pe(code);
+            let dec = crate::decoder::decode_function(&pe, 0x0040_1000, |_| false).unwrap();
+            let c = compile_function_for_isa(&dec, aarch64_android_isa()).unwrap();
+            let w: Vec<u32> = c.bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            let n = |f: &dyn Fn(u32) -> bool| w.iter().filter(|&&x| f(x)).count();
+            assert_eq!(n(&|x| ACQ_LOADS.iter().any(|l| x & !ACQ_REGS == l.0)), 0, "ldar left");
+            (
+                n(&|x| ACQ_LOADS.iter().any(|l| x & !ACQ_REGS == l.1)),
+                n(&|x| x == DMB_ISHLD),
+                n(&|x| x == DMB_ISHST),
+                n(&|x| x == DMB_ISH),
+            )
+        };
+        // mov eax,[ecx]; movzx edx,byte ptr [eax+4]; movss xmm0,[eax+8]; ret: ordered loads only
+        assert_eq!(count(&[0x8B, 0x01, 0x0F, 0xB6, 0x50, 0x04, 0xF3, 0x0F, 0x10, 0x40, 0x08, 0xC3]), (3, 0, 0, 0));
+        // mov eax,[esp+4]; ret: the thread's own stack
+        assert_eq!(count(&[0x8B, 0x44, 0x24, 0x04, 0xC3]), (0, 0, 0, 0));
+        // mov [ecx],eax; mov [edx],eax; ret: between two objects and at the end
+        assert_eq!(count(&[0x89, 0x01, 0x89, 0x02, 0xC3]), (0, 0, 2, 0));
+        // movaps xmm0,[ecx]; ret: no load-acquire for vectors
+        assert_eq!(count(&[0x0F, 0x28, 0x01, 0xC3]), (0, 1, 1, 0));
+        // lea eax,[esp+4]; mov [ecx],eax; ret: the argument before its address
+        assert_eq!(count(&[0x8D, 0x44, 0x24, 0x04, 0x89, 0x01, 0xC3]).2, 2);
+        // mfence; ret
+        assert_eq!(count(&[0x0F, 0xAE, 0xF0, 0xC3]), (0, 0, 0, FULL_FENCES));
+        set_strongmem_level(0);
     }
 
     /// Optional full-binary ARM64 Cranelift codegen sweep driven by environment variables

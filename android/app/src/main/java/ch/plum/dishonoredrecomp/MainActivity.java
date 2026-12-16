@@ -46,6 +46,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     static native String nativeLogTail();
     static native void nativeSetSurface(Surface surface);
     static native int nativePresentCount();
+    static native int nativeSavesWritten();
     static native void nativePad(int index, boolean connected, int buttons, int lt, int rt, int lx, int ly, int rx, int ry);
     static native void nativeKey(int vk, boolean down);
     static native void nativeMouse(float nx, float ny, int buttons, int wheel);
@@ -88,7 +89,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private boolean touchOverlayUserState;
     private TouchPad touchPad;
     private TextSink textSink;
-    private TextView kbdButton, padToggleButton;
+    private TextView kbdButton, padToggleButton, saveNote;
     private static MainActivity current;
 
     @Override protected void onCreate(Bundle b) {
@@ -184,6 +185,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         kbdButton.setVisibility(View.GONE);
         topTools.addView(kbdButton);
         frame.addView(topTools, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END));
+
+        saveNote = new TextView(this);
+        saveNote.setTextSize(16);
+        saveNote.setTextColor(Color.WHITE);
+        saveNote.setShadowLayer(6f, 0f, 1f, Color.BLACK);
+        saveNote.setBackgroundColor(Color.argb(120, 0, 0, 0));
+        saveNote.setPadding(34, 12, 34, 12);
+        saveNote.setVisibility(View.GONE);
+        FrameLayout.LayoutParams np = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        np.topMargin = 28;
+        frame.addView(saveNote, np);
 
         current = this;
         ((android.hardware.input.InputManager) getSystemService(INPUT_SERVICE)).registerInputDeviceListener(
@@ -599,6 +611,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     void poll() {
         ui.postDelayed(() -> {
             if (started) {
+                pollSaves();
                 String s = nativeStatus();
                 if (nativeIsLazyJit() && nativePresentCount() == 0) {
                     long[] st = nativeJitStats();
@@ -755,6 +768,44 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
         touchPad.setAlpha(touchAlpha());
         if (padToggleButton != null) padToggleButton.setAlpha((show ? 1.0f : 0.45f) * touchAlpha());
+    }
+
+    /* Message at the top of the screen: "saved" once the game has written the file (quick save, menu or
+     * automatic save), "not saved" when a press on Save produced none within SAVE_WAIT_MS. In the
+     * language of the phone. */
+    private static final int SAVE_WAIT_MS = 15000;
+    private static int savesSeen;        /* static like the native count: both survive a new activity */
+    private long savePressedAt;
+    private final Runnable hideNote = () -> { if (saveNote != null) saveNote.setVisibility(View.GONE); };
+    private void note(String en, String fr, String de, int ms) {
+        String l = android.content.res.Resources.getSystem().getConfiguration().getLocales().get(0).getLanguage();
+        saveNote.setText(l.equals("fr") ? fr : l.equals("de") ? de : en);
+        saveNote.setVisibility(View.VISIBLE);
+        ui.removeCallbacks(hideNote);
+        ui.postDelayed(hideNote, ms);
+    }
+    static void onQuickKey(boolean save) {
+        MainActivity a = current;
+        if (a == null || !a.started) return;
+        if (save) {
+            a.savePressedAt = SystemClock.uptimeMillis();
+            a.note("Saving\u2026", "Sauvegarde\u2026", "Speichern\u2026", SAVE_WAIT_MS + 1000);
+        } else if (new File(a.savesDir(), "DisQuickSave.sav").exists()) {
+            a.note("Loading\u2026", "Chargement\u2026", "Laden\u2026", 3000);
+        } else {
+            a.note("No quick save yet", "Aucune sauvegarde rapide", "Noch kein Schnellspeicherstand", 4000);
+        }
+    }
+    private void pollSaves() {
+        int n = nativeSavesWritten();
+        if (n != savesSeen) {
+            savesSeen = n;
+            savePressedAt = 0;
+            note("\u2713 Game saved", "\u2713 Partie sauvegard\u00e9e", "\u2713 Spiel gespeichert", 2500);
+        } else if (savePressedAt != 0 && SystemClock.uptimeMillis() - savePressedAt > SAVE_WAIT_MS) {
+            savePressedAt = 0;
+            note("Not saved", "Aucune sauvegarde faite", "Nicht gespeichert", 4000);
+        }
     }
 
     /* Opacity of the touch controls: AC_TOUCH_ALPHA=<10..100> (percent) in <user dir>/env.txt. */
